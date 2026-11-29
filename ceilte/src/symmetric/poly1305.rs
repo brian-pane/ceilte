@@ -131,6 +131,7 @@ impl<S: Simd> Poly1305<S> {
             let e0 = d0;
             let (e1, carry) = d1.overflowing_add(d2);
             // d3 < 2^63, and d4 < 2^60, so d3+d4 won't overflow.
+            // FIXME: to avoid overflow, d3 also needs to have some zero bits around 2^60.
             let (e2, _) = d3.carrying_add(d4, carry);
             (e0, e1, e2)
         }
