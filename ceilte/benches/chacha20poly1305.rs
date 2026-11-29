@@ -16,7 +16,7 @@ fn _celite_chacha20poly1305<S: Simd>(simd: S, c: &mut Criterion) {
     c.bench_function("chacha20poly1305 2KB", |b| {
         b.iter(|| {
             let mut chacha20 = chacha20::ChaCha20::new(simd, &key, &nonce);
-            chacha20.cipher(black_box(&mut data));
+            chacha20.cipher_in_place(black_box(&mut data));
         })
     });
 }

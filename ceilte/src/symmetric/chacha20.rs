@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use core::cmp::min;
 use core::ops::{Add, BitOr, BitXor, Index, Shl, Shr};
 use fearless_simd::{
     Bytes, Simd, SimdBase, SimdFrom, SimdSplit, u8x16, u8x32, u32x4, u32x8, u64x2,
@@ -67,26 +68,104 @@ impl<S: Simd> ChaCha20<S> {
 
     const SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 
-    pub fn cipher(&mut self, buffer: &mut [u8]) {
+    pub fn cipher_in_place(&mut self, buffer: &mut [u8]) {
         let (blocks_x4, remainder) = buffer.as_chunks_mut::<256>();
         for block_x4 in blocks_x4 {
-            self.core_x4(block_x4);
+            self.process_block_x4_in_place(block_x4);
         }
         let (blocks_x1, remainder) = remainder.as_chunks_mut::<64>();
         for block_x1 in blocks_x1 {
-            self.core_x1(block_x1);
+            self.process_block_x1_in_place(block_x1);
         }
         if !remainder.is_empty() {
             let mut keystream = [0; 64];
-            self.core_x1(&mut keystream);
+            self.process_block_x1_in_place(&mut keystream);
             for (out, key) in remainder.iter_mut().zip(keystream.iter()) {
                 *out ^= key;
             }
         }
     }
 
+    pub fn cipher(&mut self, input: &[u8], output: &mut [u8]) {
+        let input = &input[..min(input.len(), output.len())];
+        let (blocks_x4, remainder) = input.as_chunks::<256>();
+        let mut offset = 0;
+        for block_x4 in blocks_x4 {
+            self.process_block_x4(
+                block_x4,
+                (&mut output[offset..offset + 256]).try_into().unwrap(),
+            );
+            offset += 256;
+        }
+        let (blocks_x1, remainder) = remainder.as_chunks::<64>();
+        for block_x1 in blocks_x1 {
+            self.process_block_x1(
+                block_x1,
+                (&mut output[offset..offset + 64]).try_into().unwrap(),
+            );
+            offset += 64;
+        }
+        if !remainder.is_empty() {
+            let mut keystream = [0; 64];
+            keystream[..remainder.len()].copy_from_slice(remainder);
+            self.process_block_x1_in_place(&mut keystream);
+            output[offset..].copy_from_slice(&keystream[..remainder.len()]);
+        }
+    }
+
+    // Compute four blocks of ChaCha20, xor the result with the byes from `input`, and write to `output`.
+    fn process_block_x4(&mut self, input: &[u8; 256], output: &mut [u8; 256]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x4();
+        for i in 0..4 {
+            Self::xor(
+                a_rows[i],
+                (&input[i * 64..i * 64 + 16]).try_into().unwrap(),
+                (&mut output[i * 64..i * 64 + 16]).try_into().unwrap(),
+            );
+            Self::xor(
+                b_rows[i],
+                (&input[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
+                (&mut output[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
+            );
+            Self::xor(
+                c_rows[i],
+                (&input[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
+                (&mut output[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
+            );
+            Self::xor(
+                d_rows[i],
+                (&input[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
+                (&mut output[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
+            );
+        }
+    }
+
     // Compute four blocks of ChaCha20 and exclusive-or the results onto `buffer`.
-    fn core_x4(&mut self, buffer: &mut [u8; 256]) {
+    fn process_block_x4_in_place(&mut self, buffer: &mut [u8; 256]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x4();
+        for i in 0..4 {
+            Self::xor_in_place(
+                a_rows[i],
+                (&mut buffer[i * 64..i * 64 + 16]).try_into().unwrap(),
+            );
+            Self::xor_in_place(
+                b_rows[i],
+                (&mut buffer[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
+            );
+            Self::xor_in_place(
+                c_rows[i],
+                (&mut buffer[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
+            );
+            Self::xor_in_place(
+                d_rows[i],
+                (&mut buffer[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
+            );
+        }
+    }
+
+    // Compute four blocks of ChaCha20.
+    #[allow(clippy::type_complexity)]
+    fn core_x4(&mut self) -> ([u32x4<S>; 4], [u32x4<S>; 4], [u32x4<S>; 4], [u32x4<S>; 4]) {
         // Transpose the state into columns, which will make it more efficient to
         // compute the ChaCha rounds.
         let mut col_a = [
@@ -172,6 +251,7 @@ impl<S: Simd> ChaCha20<S> {
             ]
         }
 
+        // Add the original value to each row to complete the ChaCha computation.
         let mut a_rows = cols_to_rows(&col_a);
         for a in a_rows.iter_mut() {
             *a = a.add(u32x4::simd_from(self.simd, Self::SIGMA));
@@ -192,29 +272,49 @@ impl<S: Simd> ChaCha20<S> {
         for (seq, row) in d_rows.iter_mut().enumerate().skip(1) {
             *row = row.add(u32x4::simd_from(self.simd, [seq as u32, 0, 0, 0]));
         }
-        for i in 0..4 {
-            Self::xor(
-                a_rows[i],
-                (&mut buffer[i * 64..i * 64 + 16]).try_into().unwrap(),
-            );
-            Self::xor(
-                b_rows[i],
-                (&mut buffer[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
-            );
-            Self::xor(
-                c_rows[i],
-                (&mut buffer[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
-            );
-            Self::xor(
-                d_rows[i],
-                (&mut buffer[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
-            );
-        }
+
+        // Update the block counter to reflect the number of blocks we just computed.
         self.nonce = self.nonce.add(u32x4::simd_from(self.simd, [4, 0, 0, 0]));
+
+        (a_rows, b_rows, c_rows, d_rows)
     }
 
     // Compute one block of ChaCha20 and exclusive-or the results onto `buffer`.
-    fn core_x1(&mut self, buffer: &mut [u8; 64]) {
+    fn process_block_x1_in_place(&mut self, buffer: &mut [u8; 64]) {
+        let (row_a, row_b, row_c, row_d) = self.core_x1();
+        Self::xor_in_place(row_a, (&mut buffer[0..16]).try_into().unwrap());
+        Self::xor_in_place(row_b, (&mut buffer[16..32]).try_into().unwrap());
+        Self::xor_in_place(row_c, (&mut buffer[32..48]).try_into().unwrap());
+        Self::xor_in_place(row_d, (&mut buffer[48..64]).try_into().unwrap());
+    }
+
+    // Compute one block of ChaCha20, xor the result with the contents of `input`, and write to `output`.
+    fn process_block_x1(&mut self, input: &[u8; 64], output: &mut [u8; 64]) {
+        let (row_a, row_b, row_c, row_d) = self.core_x1();
+        println!("about to xor from input to output buffer");
+        Self::xor(
+            row_a,
+            (&input[0..16]).try_into().unwrap(),
+            (&mut output[0..16]).try_into().unwrap(),
+        );
+        Self::xor(
+            row_b,
+            (&input[16..32]).try_into().unwrap(),
+            (&mut output[16..32]).try_into().unwrap(),
+        );
+        Self::xor(
+            row_c,
+            (&input[32..48]).try_into().unwrap(),
+            (&mut output[32..48]).try_into().unwrap(),
+        );
+        Self::xor(
+            row_d,
+            (&input[48..64]).try_into().unwrap(),
+            (&mut output[48..64]).try_into().unwrap(),
+        );
+    }
+
+    fn core_x1(&mut self) -> (u32x4<S>, u32x4<S>, u32x4<S>, u32x4<S>) {
         let mut row_a = u32x4::simd_from(self.simd, Self::SIGMA);
         let (mut row_b, mut row_c) = self.key.split();
         let mut row_d = self.nonce;
@@ -241,18 +341,25 @@ impl<S: Simd> ChaCha20<S> {
         row_b = row_b.add(row_b_saved);
         row_c = row_c.add(row_c_saved);
         row_d = row_d.add(row_d_saved);
-        Self::xor(row_a, (&mut buffer[0..16]).try_into().unwrap());
-        Self::xor(row_b, (&mut buffer[16..32]).try_into().unwrap());
-        Self::xor(row_c, (&mut buffer[32..48]).try_into().unwrap());
-        Self::xor(row_d, (&mut buffer[48..64]).try_into().unwrap());
+
+        // Update the block counter.
         self.nonce = self.nonce.add(u32x4::simd_from(self.simd, [1, 0, 0, 0]));
+
+        (row_a, row_b, row_c, row_d)
     }
 
     // Exclusive-or `value` onto the contents of `buffer`.
-    fn xor(value: u32x4<S>, buffer: &mut [u8; 16]) {
+    fn xor_in_place(value: u32x4<S>, buffer: &mut [u8; 16]) {
         let current = u8x16::simd_from(value.simd, *buffer);
         let result = value.to_bytes().bitxor(current);
         result.store_array(buffer);
+    }
+
+    // Exclusive-or `value` with the contents of `input` and write to `output`.
+    fn xor(value: u32x4<S>, input: &[u8; 16], output: &mut [u8; 16]) {
+        let current = u8x16::simd_from(value.simd, *input);
+        let result = value.to_bytes().bitxor(current);
+        result.store_array(output);
     }
 }
 
@@ -264,14 +371,7 @@ mod tests {
     // Test vectors from RFC 8439 appendix A.1
     #[test]
     fn chacha20_rfc8439_a1_test_vectors() {
-        let level = Level::new();
-
         // Test vector 1
-        let key = [0; 32];
-        let nonce = [0; 16];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut data = [0; 64];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = u32_to_bytes(&[
             0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653,
@@ -279,15 +379,9 @@ mod tests {
             0x7c5941da, 0x8d485751, 0x3fe02477, 0x374ad8b8,
             0xf4b8436a, 0x1ca11815, 0x69b687c3, 0x8665eeb2,
         ]);
-        assert_eq!(data, expected.as_slice());
+        test_chacha20(&[0; 32], &[0; 16], &[0; 64], expected.as_slice());
 
         // Test vector 2
-        let key = [0; 32];
-        // Block counter starts at 1
-        let nonce = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut data = [0; 64];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = u32_to_bytes(&[
             0xbee7079f, 0x7a385155, 0x7c97ba98, 0x0d082d73,
@@ -295,14 +389,15 @@ mod tests {
             0x7621b729, 0x434ee69c, 0xb03371d5, 0xd539d874,
             0x281fed31, 0x45fb0a51, 0x1f0ae1ac, 0x6f4d794b,
         ]);
-        assert_eq!(data, expected.as_slice());
+        test_chacha20(
+            &[0; 32],
+            // Block counter starts at 1
+            &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[0; 64],
+            expected.as_slice(),
+        );
 
         // Test vectors 1 and 2, concatenated
-        let key = [0; 32];
-        let nonce = [0; 16];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut data = [0; 128];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = u32_to_bytes(&[
             0xade0b876, 0x903df1a0, 0xe56a5d40, 0x28bd8653,
@@ -315,7 +410,7 @@ mod tests {
             0x7621b729, 0x434ee69c, 0xb03371d5, 0xd539d874,
             0x281fed31, 0x45fb0a51, 0x1f0ae1ac, 0x6f4d794b,
         ]);
-        assert_eq!(data, expected.as_slice());
+        test_chacha20(&[0; 32], &[0; 16], &[0; 128], expected.as_slice());
 
         // Test vector 3
         let key = [
@@ -323,9 +418,6 @@ mod tests {
             0, 0, 1,
         ];
         let nonce = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut data = [0; 64];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = u32_to_bytes(&[
             0x2452eb3a, 0x9249f8ec, 0x8d829d9b, 0xddd4ceb1,
@@ -333,17 +425,15 @@ mod tests {
             0xbb00ca8e, 0xda3ba7b4, 0xc4b592d1, 0xfdf2732f,
             0x4436274e, 0x2561b3c8, 0xebdd4aa6, 0xa0136c00,
         ]);
-        assert_eq!(data, expected.as_slice());
+        test_chacha20(&key, &nonce, &[0; 64], expected.as_slice());
 
         // Test vector 4
+        #[rustfmt::skip]
         let key = [
-            0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0,
+            0, 0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         ];
         let nonce = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut data = [0; 64];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = u32_to_bytes(&[
             0xfb4dd572, 0x4bc42ef1, 0xdf922636, 0x327f1394,
@@ -351,14 +441,10 @@ mod tests {
             0xa25ab213, 0x48a6b46c, 0x1b9d9bcb, 0x092c5be6,
             0x546ca624, 0x1bec45d5, 0x87f47473, 0x96f0992e,
         ]);
-        assert_eq!(data, expected.as_slice());
+        test_chacha20(&key, &nonce, &[0; 64], expected.as_slice());
 
         // Test vector 5
-        let key = [0; 32];
         let nonce = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut data = [0; 64];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = u32_to_bytes(&[
             0x374dc6c2, 0x3736d58c, 0xb904e24a, 0xcd3f93ef,
@@ -366,14 +452,12 @@ mod tests {
             0x0e0e978a, 0xf3145c95, 0x1b748ea8, 0xf786c297,
             0x99c28f5f, 0x628314e8, 0x398a19fa, 0x6ded1b53,
         ]);
-        assert_eq!(data, expected.as_slice());
+        test_chacha20(&[0; 32], &nonce, &[0; 64], expected.as_slice());
     }
 
     // Test vectors from RFC 8439 appendix A.2
     #[test]
     fn chacha20_rfc8439_a2_test_vectors() {
-        let level = Level::new();
-
         // Test vector 1 is already covered in the appendix A.1 tests.
 
         // Test vector 2
@@ -382,9 +466,8 @@ mod tests {
             0, 0, 1,
         ];
         let nonce = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
         #[rustfmt::skip]
-        let mut data = [
+        let input = [
             0x41, 0x6e, 0x79, 0x20, 0x73, 0x75, 0x62, 0x6d, 0x69, 0x73, 0x73, 0x69, 0x6f, 0x6e, 0x20, 0x74,
             0x6f, 0x20, 0x74, 0x68, 0x65, 0x20, 0x49, 0x45, 0x54, 0x46, 0x20, 0x69, 0x6e, 0x74, 0x65, 0x6e,
             0x64, 0x65, 0x64, 0x20, 0x62, 0x79, 0x20, 0x74, 0x68, 0x65, 0x20, 0x43, 0x6f, 0x6e, 0x74, 0x72,
@@ -410,7 +493,6 @@ mod tests {
             0x20, 0x77, 0x68, 0x69, 0x63, 0x68, 0x20, 0x61, 0x72, 0x65, 0x20, 0x61, 0x64, 0x64, 0x72, 0x65,
             0x73, 0x73, 0x65, 0x64, 0x20, 0x74, 0x6f,
         ];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = [
             0xa3, 0xfb, 0xf0, 0x7d, 0xf3, 0xfa, 0x2f, 0xde, 0x4f, 0x37, 0x6c, 0xa2, 0x3e, 0x82, 0x73, 0x70,
@@ -438,7 +520,7 @@ mod tests {
             0x7a, 0xc6, 0x1d, 0xd2, 0x9c, 0x6f, 0x21, 0xba, 0x5b, 0x86, 0x2f, 0x37, 0x30, 0xe3, 0x7c, 0xfd,
             0xc4, 0xfd, 0x80, 0x6c, 0x22, 0xf2, 0x21,
         ];
-        assert_eq!(data, expected);
+        test_chacha20(&key, &nonce, &input, expected.as_slice());
 
         // Test vector 3
         #[rustfmt::skip]
@@ -447,9 +529,8 @@ mod tests {
             0x47, 0x39, 0x17, 0xc1, 0x40, 0x2b, 0x80, 0x09, 0x9d, 0xca, 0x5c, 0xbc, 0x20, 0x70, 0x75, 0xc0,
         ];
         let nonce = [42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2];
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
         #[rustfmt::skip]
-        let mut data = [
+        let input = [
             0x27, 0x54, 0x77, 0x61, 0x73, 0x20, 0x62, 0x72, 0x69, 0x6c, 0x6c, 0x69, 0x67, 0x2c, 0x20, 0x61,
             0x6e, 0x64, 0x20, 0x74, 0x68, 0x65, 0x20, 0x73, 0x6c, 0x69, 0x74, 0x68, 0x79, 0x20, 0x74, 0x6f,
             0x76, 0x65, 0x73, 0x0a, 0x44, 0x69, 0x64, 0x20, 0x67, 0x79, 0x72, 0x65, 0x20, 0x61, 0x6e, 0x64,
@@ -459,7 +540,6 @@ mod tests {
             0x73, 0x2c, 0x0a, 0x41, 0x6e, 0x64, 0x20, 0x74, 0x68, 0x65, 0x20, 0x6d, 0x6f, 0x6d, 0x65, 0x20,
             0x72, 0x61, 0x74, 0x68, 0x73, 0x20, 0x6f, 0x75, 0x74, 0x67, 0x72, 0x61, 0x62, 0x65, 0x2e,
         ];
-        cipher.cipher(&mut data);
         #[rustfmt::skip]
         let expected = [
             0x62, 0xe6, 0x34, 0x7f, 0x95, 0xed, 0x87, 0xa4, 0x5f, 0xfa, 0xe7, 0x42, 0x6f, 0x27, 0xa1, 0xdf,
@@ -471,7 +551,24 @@ mod tests {
             0x04, 0xc6, 0xa8, 0xd1, 0xbc, 0xd1, 0xbf, 0x4d, 0x50, 0xd6, 0x15, 0x4b, 0x6d, 0xa7, 0x31, 0xb1,
             0x87, 0xb5, 0x8d, 0xfd, 0x72, 0x8a, 0xfa, 0x36, 0x75, 0x7a, 0x79, 0x7a, 0xc1, 0x88, 0xd1,
         ];
-        assert_eq!(data, expected);
+        test_chacha20(&key, &nonce, &input, expected.as_slice());
+    }
+
+    // Verify both the `cipher` and the `cipher_in_place` functions of `ChaCha20`.
+    fn test_chacha20(key: &[u8; 32], nonce: &[u8; 16], input: &[u8], expected: &[u8]) {
+        let level = Level::new();
+        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
+        let mut output = Vec::with_capacity(input.len());
+        for _ in 0..input.len() {
+            output.push(0);
+        }
+        cipher.cipher(&input, &mut output);
+        assert_eq!(output, expected);
+
+        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
+        let mut inout = input.to_owned();
+        cipher.cipher_in_place(&mut inout);
+        assert_eq!(*inout, *expected);
     }
 
     fn u32_to_bytes(vals: &[u32]) -> Vec<u8> {
