@@ -1,0 +1,30 @@
+Ceilte
+======
+
+Ceilte is a Rust library that provides implementations of some standard encryption functions used by TLS.
+
+Platforms Supported
+===================
+- [x] AArch64
+- [ ] x86_64 (planned)
+
+Features
+========
+
+This project is being developed without AI assistance, so development may proceed slowly.
+
+**AEAD**
+- [ ] ChaCha20-Poly1305 (in development)
+
+**Symmetric Encryption**
+- [x] ChaCha20
+
+**Message Authentication**
+- [x] Poly1305
+
+Acknowledgements
+================
+
+Ceilte was inspired by the libraries [Graviola](https://docs.rs/graviola/latest/graviola/) and [aws-lc](https://github.com/aws/aws-lc).
+
+Ceilte uses [fearless_simd](https://docs.rs/fearless_simd/latest/fearless_simd/) to implement performant vectorized code in portable Rust.
