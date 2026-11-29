@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: MIT
 
-#![forbid(unsafe_code)]
-
 use core::ops::{Add, BitOr, BitXor, Index, Shl, Shr};
 use fearless_simd::{
     Bytes, Simd, SimdBase, SimdFrom, SimdSplit, u8x16, u8x32, u32x4, u32x8, u64x2,
