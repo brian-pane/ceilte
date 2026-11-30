@@ -295,7 +295,6 @@ impl<S: Simd> ChaCha20<S> {
     // Compute one block of ChaCha20, xor the result with the contents of `input`, and write to `output`.
     fn process_block_x1(&mut self, input: &[u8; 64], output: &mut [u8; 64]) {
         let (row_a, row_b, row_c, row_d) = self.core_x1();
-        println!("about to xor from input to output buffer");
         Self::xor(
             row_a,
             (&input[0..16]).try_into().unwrap(),
