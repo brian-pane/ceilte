@@ -130,8 +130,7 @@ impl<S: Simd> Poly1305<S> {
             debug_assert!(d4.leading_zeros() >= 1);
             let e0 = d0;
             let (e1, carry) = d1.overflowing_add(d2);
-            // d3 < 2^63, and d4 < 2^60, so d3+d4 won't overflow.
-            // FIXME: to avoid overflow, d3 also needs to have some zero bits around 2^60.
+            // d3 < 4 * 2^60, and d4 < 2^60, so d3 + d4 < 5 * 2^60, therfore this add won't overflow.
             let (e2, _) = d3.carrying_add(d4, carry);
             (e0, e1, e2)
         }
@@ -160,6 +159,7 @@ impl<S: Simd> Poly1305<S> {
         (self.acc[1], carry) = self.acc[1].carrying_add(f1, carry);
         (self.acc[2], _) = (f2 & 0x3).carrying_add(0, carry);
         debug_assert!(self.acc[2].leading_zeros() >= 61);
+        debug_assert!(self.acc[2] <= 4);
     }
 }
 
