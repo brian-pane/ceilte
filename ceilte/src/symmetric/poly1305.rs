@@ -97,7 +97,7 @@ impl<S: Simd> Poly1305<S> {
         // and only the lower three bits of acc[2] are used.
         (self.acc[2], _) = self.acc[2].carrying_add(n[2], carry);
 
-        // Step 2: acc *= r
+        // Step 2: acc * r
         // This uses basic long division, except the digits are 64-bit and
         // certain properties of acc and r guarantee that some of the
         // calculations cannot overflow.
@@ -152,12 +152,61 @@ impl<S: Simd> Poly1305<S> {
         let (f3, _) = e5.carrying_add(0, carry);
 
         // Step 3: Partially reduce acc so it fits in 131 bytes.
+        // After the multiplication above, f = [f0, f1, f2, f3] holds the product of
+        // self.acc * self.r. This product is 256 bits, so we need to reduce it by
+        // computing self.acc = f mod (2^130 - 5). This can be done with a simple addition.
+        // The reduction depends on an identity: 2^130 == 5 mod (2^130 - 5).
+        //
+        // For brevity, let p refer to the modulus: p 2^130 - 5
+        // Note that p mod p == 0 (just as, say, 10 mod 10 == 0)
+        //   (2^130 - 5) mod p == 0
+        //   2^130 mod p - 5 mod p == 0
+        //   2^130 mod p == 5 mod p
+        //   2^130 mod p == 5
+        //
+        // We can split f into two parts, putting the lower 130 bits in f_low and
+        // the upper 126 bits in f_high.
+        // f == 2^130 * f_high + f_low
+        //
+        // f mod p == (2^130 * f_high + f_low) mod p
+        //         == ((2^130 * f_high) mod p + (f_low mod p)) mod p
+        //         == ((2^130 mod p) * (f_high mod_p) + (f_low mod p)) mod p
+        //         == ((2^130 mod p) * f_high + f_low) mod p
+        // But because 2^130 mod p == 5, that simplifies to:
+        // f mod p == (5 * f_high + f_low) mod p
+        // f_low = [f0, f1, f2 & 0x3]  low 130 bits
+        // f_high = [(f2 >> 2) | (f3 << 62), f3 >> 2] // upper 126 bits, shifted 2 to the right
+        //
+        // We can replace the multiplication with addition:
+        // 5 * f_high == 5 * [(f2 >> 2) | (f3 << 62), f3 >> 2]
+        //            == [5 * ((f2 >> 2) | (f3 << 62)), 5 * (f3 >> 2)]
+        //            == [4 * ((f2 >> 2) | (f3 << 62)) + 1 * ((f2 >> 2) | (f3 << 62)),
+        //                  4 * (f3 >> 2) + 1 * (f3 >> 2]
+        //            == [(f2 & !0b11) + (f2 >> 2) | (f3 << 62),
+        //                  f3 & !0b11 + (f3 >> 2)]
         let mut carry;
         (self.acc[0], carry) = f0.overflowing_add(f2 & !0x03);
+        debug_assert!(f3.leading_zeros() >= 1); // so the following add will not overflow.
         (self.acc[1], _) = f3.carrying_add(f3 >> 2, carry);
         (self.acc[0], carry) = self.acc[0].overflowing_add((f3 << 62) | (f2 >> 2));
         (self.acc[1], carry) = self.acc[1].carrying_add(f1, carry);
         (self.acc[2], _) = (f2 & 0x3).carrying_add(0, carry);
+
+        // Now self.acc == 5 * f_high + f_low
+        // This value may be larger than p; we would need to do an additional
+        //   self.acc mod p
+        // operation to complete the reduction. However, because f_high was a 126 bit
+        // number and f_low was 130 bits, 5 * f_high + f_low will fit in 131 bits. This
+        // is good enough for now, because of two properties of the 131-bit value:
+        //   1. If acc is not < 2^130 - 5, it is still smaller than 2 * (2^130 - 5),
+        //      which would have a 132-bit representation. So when we later need to
+        //      compute self.acc mod (2^130 - 5) in the `finish` function, that
+        //      can be done by simply subtracting 2^130 - 5.
+        //   2. Note from the calculations above that self.acc[2] is
+        //        (f2 & 0x3).carrying_add(0, carry)
+        //      Therefore the value of self.acc[2] will be at most 4. This ensures
+        //      that certain multiplications in the next round cannot overflow,
+        //      allowing for more efficient code.
         debug_assert!(self.acc[2].leading_zeros() >= 61);
         debug_assert!(self.acc[2] <= 4);
     }
