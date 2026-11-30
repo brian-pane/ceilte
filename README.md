@@ -14,7 +14,8 @@ Features
 This project is being developed without AI assistance, so development may proceed slowly.
 
 **AEAD**
-- [ ] ChaCha20-Poly1305 (in development)
+- [x] ChaCha20-Poly1305
+- [ ] AES-GCM (planned)
 
 **Symmetric Encryption**
 - [x] ChaCha20
