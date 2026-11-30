@@ -155,11 +155,10 @@ impl<S: Simd> Poly1305<S> {
         // Step 3: Partially reduce acc so it fits in 131 bytes.
         let mut carry;
         (self.acc[0], carry) = f0.overflowing_add(f2 & !0x03);
-        (self.acc[1], carry) = f1.carrying_add(f3.wrapping_add(f3 >> 2), carry);
-        (self.acc[2], _) = (f2 & 0x03).carrying_add(0, carry);
+        (self.acc[1], _) = f3.carrying_add(f3 >> 2, carry);
         (self.acc[0], carry) = self.acc[0].overflowing_add((f3 << 62) | (f2 >> 2));
-        (self.acc[1], carry) = self.acc[1].carrying_add(0, carry);
-        (self.acc[2], _) = self.acc[2].carrying_add(0, carry);
+        (self.acc[1], carry) = self.acc[1].carrying_add(f1, carry);
+        (self.acc[2], _) = (f2 & 0x3).carrying_add(0, carry);
         debug_assert!(self.acc[2].leading_zeros() >= 61);
     }
 }
