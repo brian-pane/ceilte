@@ -28,4 +28,7 @@ Acknowledgements
 
 Ceilte was inspired by the libraries [Graviola](https://docs.rs/graviola/latest/graviola/) and [aws-lc](https://github.com/aws/aws-lc).
 
-Ceilte uses [fearless_simd](https://docs.rs/fearless_simd/latest/fearless_simd/) to implement performant vectorized code in portable Rust.
+Ceilte uses:
+
+* [fearless_simd](https://docs.rs/fearless_simd/latest/fearless_simd/) to implement performant vectorized code in portable Rust
+* [Wycheproof](https://github.com/C2SP/wycheproof) test vectors to check the correctness of its implementations

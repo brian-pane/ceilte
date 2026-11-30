@@ -254,7 +254,7 @@ mod tests {
 
             // Encrypt
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
-            let mut output = [0; 265];
+            let mut output = vec![0; plaintext.len()];
             let result = chacha20poly1305.encrypt(&nonce, &aad, &plaintext, &mut output);
             assert!(result.is_ok());
             assert_eq!(&output, &ciphertext);
@@ -264,7 +264,7 @@ mod tests {
 
             // Encrypt with an output buffer that is too small
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
-            let mut output = [0; 264];
+            let mut output = vec![0; plaintext.len() - 1];
             let result = chacha20poly1305.encrypt(&nonce, &aad, &plaintext, &mut output);
             assert!(result.is_err());
             if let Err(err) = result {
@@ -284,7 +284,7 @@ mod tests {
             // Decrypt
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let tag = u8x16::from_slice(simd, &expected_tag);
-            let mut output = [0; 265];
+            let mut output = vec![0; ciphertext.len()];
             let result = chacha20poly1305.decrypt(&nonce, &aad, &ciphertext, &mut output, tag);
             assert!(result.is_ok());
             assert_eq!(&output, &plaintext);
@@ -292,7 +292,7 @@ mod tests {
             // Decrypt with an output buffer that is too small
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let tag = u8x16::from_slice(simd, &expected_tag);
-            let mut output = [0; 264];
+            let mut output = vec![0; plaintext.len() - 1];
             let result = chacha20poly1305.decrypt(&nonce, &aad, &ciphertext, &mut output, tag);
             assert!(result.is_err());
             if let Err(err) = result {

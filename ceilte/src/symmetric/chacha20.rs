@@ -118,7 +118,7 @@ impl<S: Simd> ChaCha20<S> {
             let mut keystream = [0; 64];
             keystream[..remainder.len()].copy_from_slice(remainder);
             self.process_block_x1_in_place(&mut keystream);
-            output[offset..].copy_from_slice(&keystream[..remainder.len()]);
+            output[offset..offset + remainder.len()].copy_from_slice(&keystream[..remainder.len()]);
         }
     }
 
@@ -562,10 +562,7 @@ mod tests {
     fn test_chacha20(key: &[u8; 32], nonce: &[u8; 16], input: &[u8], expected: &[u8]) {
         let level = Level::new();
         let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut output = Vec::with_capacity(input.len());
-        for _ in 0..input.len() {
-            output.push(0);
-        }
+        let mut output = vec![0; input.len()];
         cipher.cipher(&input, &mut output);
         assert_eq!(output, expected);
 

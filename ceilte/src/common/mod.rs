@@ -4,4 +4,4 @@
 pub mod error;
 
 #[forbid(unsafe_code)]
-pub(crate) mod const_time;
+pub mod const_time;
