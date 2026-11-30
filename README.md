@@ -5,7 +5,7 @@ Ceilte is a Rust library that provides implementations of some standard encrypti
 
 Platforms Supported
 ===================
-- [x] AArch64
+- [x] AArch64 (little-endian only)
 - [ ] x86_64 (planned)
 
 Features

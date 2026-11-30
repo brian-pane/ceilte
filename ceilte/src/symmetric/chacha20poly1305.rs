@@ -31,6 +31,17 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         Ok(self.cipher::<true>(nonce, aad, input, output))
     }
 
+    // Encrypt the content of `buffer` in-place. Return the tag computed by Poly1305.
+    pub fn encrypt_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> Result<u8x16<S>, Error> {
+        Ok(self.cipher_in_place::<true>(nonce, aad, buffer))
+    }
+
+    // Decrypt from `input` to `output` and verify that the Poly1305 output matches `tag`.
     pub fn decrypt(
         &self,
         nonce: &[u8; 12],
@@ -50,6 +61,22 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         }
     }
 
+    // Decrypt the content of `buffer` and verify that the Poly1305 output matches `tag`.
+    pub fn decrypt_in_place(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+        tag: u8x16<S>,
+    ) -> Result<(), Error> {
+        let computed_tag = self.cipher_in_place::<false>(nonce, aad, buffer);
+        if computed_tag.eq_ct(&tag) {
+            Ok(())
+        } else {
+            Err(InvalidCiphertext)
+        }
+    }
+
     // Encrypt or decrypt, depending on the `ENCRYPT` parameter. Return the tag computed by Poly1305.
     fn cipher<const ENCRYPT: bool>(
         &self,
@@ -58,6 +85,73 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         input: &[u8],
         output: &mut [u8],
     ) -> u8x16<S> {
+        let (mut chacha20, mut poly1305) = self.init_cipher(nonce, aad);
+
+        // FIXME stitch the MAC computation into the ChaCha20 loop for better cache locality.
+        if ENCRYPT {
+            chacha20.cipher(input, output);
+            let (blocks, remainder) = output.as_chunks::<16>();
+            for block in blocks {
+                poly1305.add_block(u8x16::from_slice(self.simd, block));
+            }
+            if !remainder.is_empty() {
+                poly1305.add_block(Self::pad(self.simd, remainder));
+            }
+        } else {
+            let (blocks, remainder) = input.as_chunks::<16>();
+            for block in blocks {
+                poly1305.add_block(u8x16::from_slice(self.simd, block));
+            }
+            if !remainder.is_empty() {
+                poly1305.add_block(Self::pad(self.simd, remainder));
+            }
+            chacha20.cipher(input, output);
+        }
+        let last_block = u64x2::simd_from(self.simd, [aad.len() as u64, input.len() as u64]);
+        poly1305.add_block(last_block.to_bytes());
+
+        poly1305.finish(&[])
+    }
+
+    // Encrypt or decrypt `buffer` in place, depending on the `ENCRYPT` parameter.
+    // Return the tag computed by Poly1305.
+    fn cipher_in_place<const ENCRYPT: bool>(
+        &self,
+        nonce: &[u8; 12],
+        aad: &[u8],
+        buffer: &mut [u8],
+    ) -> u8x16<S> {
+        let (mut chacha20, mut poly1305) = self.init_cipher(nonce, aad);
+
+        // FIXME stitch the MAC computation into the ChaCha20 loop for better cache locality.
+        if ENCRYPT {
+            chacha20.cipher_in_place(buffer);
+            let (blocks, remainder) = buffer.as_chunks::<16>();
+            for block in blocks {
+                poly1305.add_block(u8x16::from_slice(self.simd, block));
+            }
+            if !remainder.is_empty() {
+                poly1305.add_block(Self::pad(self.simd, remainder));
+            }
+        } else {
+            let (blocks, remainder) = buffer.as_chunks::<16>();
+            for block in blocks {
+                poly1305.add_block(u8x16::from_slice(self.simd, block));
+            }
+            if !remainder.is_empty() {
+                poly1305.add_block(Self::pad(self.simd, remainder));
+            }
+            chacha20.cipher_in_place(buffer);
+        }
+        let last_block = u64x2::simd_from(self.simd, [aad.len() as u64, buffer.len() as u64]);
+        poly1305.add_block(last_block.to_bytes());
+
+        poly1305.finish(&[])
+    }
+
+    // Initialize the ChaCha20 and Poly1305 state using the supplied `nonce` and `aad`.
+    // Upon return, the ChaCha20 block counter will be 1.
+    fn init_cipher(&self, nonce: &[u8; 12], aad: &[u8]) -> (ChaCha20<S>, Poly1305<S>) {
         // Initialize the ChaCha20 cipher with the supplied key and nonce and an initial
         // block counter value of zero. (RFC 8439 section 2.6)
         let mut nonce_with_block_counter = [0; 16];
@@ -69,12 +163,6 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         chacha20.cipher_in_place(&mut poly1305_key);
         let mut poly1305 = Poly1305::new(self.simd, &poly1305_key);
 
-        fn pad<S: Simd>(simd: S, buf: &[u8]) -> u8x16<S> {
-            let mut padded = [0; 16];
-            padded[0..buf.len()].copy_from_slice(buf);
-            u8x16::from_slice(simd, &padded)
-        }
-
         // Process the AAD bytes through the Poly1305 function. If the number of AAD bytes
         // is not a multiple of 16, append enough zero bytes to round the total length up
         // to the next multiple of 16. (RFC 8439 section 2.8)
@@ -83,33 +171,20 @@ impl<S: Simd> ChaCha20Poly1305<S> {
             poly1305.add_block(u8x16::from_slice(self.simd, aad_block));
         }
         if !remainder.is_empty() {
-            poly1305.add_block(pad(self.simd, remainder));
+            poly1305.add_block(Self::pad(self.simd, remainder));
         }
+        (chacha20, poly1305)
+    }
 
-        // FIXME stitch the MAC computation into the ChaCha20 loop for better cache locality.
-        if ENCRYPT {
-            chacha20.cipher(input, output);
-            let (blocks, remainder) = output.as_chunks::<16>();
-            for block in blocks {
-                poly1305.add_block(u8x16::from_slice(self.simd, block));
-            }
-            if !remainder.is_empty() {
-                poly1305.add_block(pad(self.simd, remainder));
-            }
+    // Create a 128-bit value from `buf` by padding it with trailing zeros as needed.
+    fn pad(simd: S, buf: &[u8]) -> u8x16<S> {
+        if buf.len() >= 16 {
+            u8x16::from_slice(simd, buf[0..16].try_into().unwrap())
         } else {
-            let (blocks, remainder) = input.as_chunks::<16>();
-            for block in blocks {
-                poly1305.add_block(u8x16::from_slice(self.simd, block));
-            }
-            if !remainder.is_empty() {
-                poly1305.add_block(pad(self.simd, remainder));
-            }
-            chacha20.cipher(input, output);
+            let mut padded = [0; 16];
+            padded[0..buf.len()].copy_from_slice(buf);
+            u8x16::from_slice(simd, &padded)
         }
-        let last_block = u64x2::simd_from(self.simd, [aad.len() as u64, input.len() as u64]);
-        poly1305.add_block(last_block.to_bytes());
-
-        poly1305.finish(&[])
     }
 }
 
@@ -176,6 +251,8 @@ mod tests {
             let expected_tag = [
                 0xee, 0xad, 0x9d, 0x67, 0x89, 0x0c, 0xbb, 0x22, 0x39, 0x23, 0x36, 0xfe, 0xa1, 0x85, 0x1f, 0x38,
             ];
+
+            // Encrypt
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let mut output = [0; 265];
             let result = chacha20poly1305.encrypt(&nonce, &aad, &plaintext, &mut output);
@@ -185,6 +262,7 @@ mod tests {
                 assert_eq!(tag.as_slice(), &expected_tag);
             }
 
+            // Encrypt with an output buffer that is too small
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let mut output = [0; 264];
             let result = chacha20poly1305.encrypt(&nonce, &aad, &plaintext, &mut output);
@@ -193,6 +271,17 @@ mod tests {
                 assert_eq!(err, BufferTooSmall);
             }
 
+            // Encrypt in place
+            let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
+            let mut inout = plaintext.to_owned();
+            let result = chacha20poly1305.encrypt_in_place(&nonce, &aad, &mut inout);
+            assert!(result.is_ok());
+            assert_eq!(&inout, &ciphertext);
+            if let Ok(tag) = result {
+                assert_eq!(tag.as_slice(), &expected_tag);
+            }
+
+            // Decrypt
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let tag = u8x16::from_slice(simd, &expected_tag);
             let mut output = [0; 265];
@@ -200,6 +289,7 @@ mod tests {
             assert!(result.is_ok());
             assert_eq!(&output, &plaintext);
 
+            // Decrypt with an output buffer that is too small
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let tag = u8x16::from_slice(simd, &expected_tag);
             let mut output = [0; 264];
@@ -209,14 +299,33 @@ mod tests {
                 assert_eq!(err, BufferTooSmall);
             }
 
+            // Decrypt in place
+            let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
+            let mut inout = ciphertext.to_owned();
+            let result = chacha20poly1305.decrypt_in_place(&nonce, &aad, &mut inout, tag);
+            assert!(result.is_ok());
+            assert_eq!(&inout, &plaintext);
+
+            // Decrypt with an invalid tag
             let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
             let mut output = [0; 265];
-            let tag = tag.bitxor(u8x16::simd_from(simd, 0xff));
-            let result = chacha20poly1305.decrypt(&nonce, &aad, &ciphertext, &mut output, tag);
+            let wrong_tag = tag.bitxor(u8x16::simd_from(simd, 0xff));
+            let result = chacha20poly1305.decrypt(&nonce, &aad, &ciphertext, &mut output, wrong_tag);
             assert!(result.is_err());
             if let Err(err) = result {
                 assert_eq!(err, InvalidCiphertext);
             }
+
+            // Decrypt in place with an invalid tag
+            let chacha20poly1305 = ChaCha20Poly1305::new(simd, &key);
+            let mut inout = ciphertext.to_owned();
+            let wrong_tag = tag.bitxor(u8x16::simd_from(simd, 0xff));
+            let result = chacha20poly1305.decrypt_in_place(&nonce, &aad, &mut inout, wrong_tag);
+            assert!(result.is_err());
+            if let Err(err) = result {
+                assert_eq!(err, InvalidCiphertext);
+            }
+
         });
     }
 }
