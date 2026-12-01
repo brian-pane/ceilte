@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::common::SecretZone;
 use core::cmp::min;
 use core::ops::{Add, BitOr, BitXor, Shl, Shr};
 use fearless_simd::{
@@ -75,6 +76,7 @@ impl<S: Simd> ChaCha20<S> {
 
     /// Encrypt or decrypt `buffer`.
     pub fn cipher_in_place(&mut self, buffer: &mut [u8]) {
+        let _secret_zone = SecretZone::new();
         let (blocks_x4, remainder) = buffer.as_chunks_mut::<256>();
         for block_x4 in blocks_x4 {
             self.process_block_x4_in_place(block_x4);
@@ -96,6 +98,7 @@ impl<S: Simd> ChaCha20<S> {
     /// If `output` is a smaller slice than `input`, only the first
     /// `output.len()` bytes of `input` are processed.
     pub fn cipher(&mut self, input: &[u8], output: &mut [u8]) {
+        let _secret_zone = SecretZone::new();
         let input = &input[..min(input.len(), output.len())];
         let (blocks_x4, remainder) = input.as_chunks::<256>();
         let mut offset = 0;

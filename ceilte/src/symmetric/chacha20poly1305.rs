@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
 
+use crate::common::SecretZone;
 use crate::common::const_time::ConstTimeEq;
 use crate::common::error::Error;
 use crate::common::error::Error::*;
@@ -25,6 +26,7 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<u8x16<S>, Error> {
+        let _secret_zone = SecretZone::new();
         if input.len() > output.len() {
             return Err(BufferTooSmall);
         }
@@ -38,6 +40,7 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         aad: &[u8],
         buffer: &mut [u8],
     ) -> Result<u8x16<S>, Error> {
+        let _secret_zone = SecretZone::new();
         Ok(self.cipher_in_place::<true>(nonce, aad, buffer))
     }
 
@@ -50,6 +53,7 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         output: &mut [u8],
         tag: u8x16<S>,
     ) -> Result<(), Error> {
+        let _secret_zone = SecretZone::new();
         if input.len() > output.len() {
             return Err(BufferTooSmall);
         }
@@ -69,6 +73,7 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         buffer: &mut [u8],
         tag: u8x16<S>,
     ) -> Result<(), Error> {
+        let _secret_zone = SecretZone::new();
         let computed_tag = self.cipher_in_place::<false>(nonce, aad, buffer);
         if computed_tag.eq_ct(&tag) {
             Ok(())
