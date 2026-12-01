@@ -5,6 +5,7 @@
 // splitting the Poly1305 state into three limbs of 64, 64, and 3 bits to
 // enable faster computation on 64-bit CPUs.
 
+use crate::common::SecretZone;
 use fearless_simd::{Bytes, Simd, SimdBase, u8x16, u64x2};
 
 pub struct Poly1305<S: Simd> {
@@ -44,6 +45,7 @@ impl<S: Simd> Poly1305<S> {
 
     /// Process a full 16-byte block of input.
     pub fn add_block(&mut self, block: u8x16<S>) {
+        let _secret_zone = SecretZone::new();
         let block = u64x2::from_bytes(block);
         let block = [block[0], block[1], 1];
         self.process_block(&block);
@@ -52,6 +54,7 @@ impl<S: Simd> Poly1305<S> {
     /// Process the remaining input (which may be empty), finish the Poly1305
     /// calculation, and return the result.
     pub fn finish(mut self, remaining_input: &[u8]) -> u8x16<S> {
+        let _secret_zone = SecretZone::new();
         let (blocks, remainder) = remaining_input.as_chunks::<16>();
         for block in blocks {
             self.add_block(u8x16::from_slice(self.simd, block));
