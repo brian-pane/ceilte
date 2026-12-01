@@ -32,3 +32,4 @@ Ceilte uses:
 
 * [fearless_simd](https://docs.rs/fearless_simd/latest/fearless_simd/) to implement performant vectorized code in portable Rust
 * [Wycheproof](https://github.com/C2SP/wycheproof) test vectors to check the correctness of its implementations
+* the [ctgrind](https://www.imperialviolet.org/2010/04/01/ctgrind.html) mode of (Valgrind)[https://valgrind.org/] to test that its cryptographic functions run in constant time without leaking information via memory or cache side channels

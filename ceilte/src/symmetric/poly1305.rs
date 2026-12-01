@@ -6,6 +6,7 @@
 // enable faster computation on 64-bit CPUs.
 
 use crate::common::SecretZone;
+use crate::common::debug_assert;
 use fearless_simd::{Bytes, Simd, SimdBase, u8x16, u64x2};
 
 pub struct Poly1305<S: Simd> {

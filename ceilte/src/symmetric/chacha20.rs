@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-use crate::common::SecretZone;
+use crate::common::{Secret, SecretSlice, SecretSliceMut, SecretZone};
 use core::cmp::min;
 use core::ops::{Add, BitOr, BitXor, Shl, Shr};
 use fearless_simd::{
@@ -8,7 +8,7 @@ use fearless_simd::{
 };
 
 pub struct ChaCha20<S: Simd> {
-    key: u32x8<S>,
+    key: Secret<u32x8<S>>,
     nonce: u32x4<S>,
     simd: S,
 }
@@ -67,7 +67,7 @@ impl<S: Simd> ChaCha20<S> {
     /// Note: the lower 32 bits of the nonce are used as the initial
     /// block counter.
     pub fn new(simd: S, key: &[u8; 32], nonce: &[u8; 16]) -> Self {
-        let key = u32x8::from_bytes(u8x32::simd_from(simd, *key));
+        let key = Secret::new(u32x8::from_bytes(u8x32::simd_from(simd, *key)));
         let nonce = u32x4::from_bytes(u8x16::simd_from(simd, *nonce));
         Self { key, nonce, simd }
     }
@@ -77,6 +77,7 @@ impl<S: Simd> ChaCha20<S> {
     /// Encrypt or decrypt `buffer`.
     pub fn cipher_in_place(&mut self, buffer: &mut [u8]) {
         let _secret_zone = SecretZone::new();
+        let mut buffer = SecretSliceMut::new(buffer);
         let (blocks_x4, remainder) = buffer.as_chunks_mut::<256>();
         for block_x4 in blocks_x4 {
             self.process_block_x4_in_place(block_x4);
@@ -100,6 +101,8 @@ impl<S: Simd> ChaCha20<S> {
     pub fn cipher(&mut self, input: &[u8], output: &mut [u8]) {
         let _secret_zone = SecretZone::new();
         let input = &input[..min(input.len(), output.len())];
+        let input = SecretSlice::new(input);
+        let mut output = SecretSliceMut::new(output);
         let (blocks_x4, remainder) = input.as_chunks::<256>();
         let mut offset = 0;
         for block_x4 in blocks_x4 {

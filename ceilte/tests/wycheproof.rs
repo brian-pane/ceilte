@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 mod tests {
-    use ceilte::common::const_time::ConstTimeEq;
+    use ceilte::common::ConstTimeEq;
     use ceilte::symmetric::chacha20poly1305::ChaCha20Poly1305;
     use fearless_simd::{Level, SimdBase, dispatch, u8x16};
     use wycheproof;

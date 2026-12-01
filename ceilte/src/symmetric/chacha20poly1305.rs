@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: MIT
 
+use crate::common::ConstTimeEq;
+use crate::common::Error;
+use crate::common::Error::*;
 use crate::common::SecretZone;
-use crate::common::const_time::ConstTimeEq;
-use crate::common::error::Error;
-use crate::common::error::Error::*;
 use crate::symmetric::chacha20::ChaCha20;
 use crate::symmetric::poly1305::Poly1305;
 use fearless_simd::{Bytes, Simd, SimdBase, SimdFrom, u8x16, u64x2};
