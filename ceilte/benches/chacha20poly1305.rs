@@ -38,19 +38,24 @@ fn bench_chacha20poly1305(c: &mut Criterion) {
         inout: &mut [u8],
     ) {
         let chacha20poly1305 = ChaCha20Poly1305::new(simd, key);
-        _ = chacha20poly1305.encrypt_in_place(black_box(nonce), black_box(aad), black_box(inout));
+        _ = black_box(chacha20poly1305.encrypt_in_place(
+            black_box(nonce),
+            black_box(aad),
+            black_box(inout),
+        ));
     }
 
     fn aws_lc_chacha20poly1305(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], inout: &mut [u8]) {
         let key = UnboundKey::new(&CHACHA20_POLY1305, key).unwrap();
         let key = LessSafeKey::new(key);
-        _ = key
-            .seal_in_place_separate_tag(
+        _ = black_box(
+            key.seal_in_place_separate_tag(
                 nonce.into(),
                 black_box(aws_lc_rs::aead::Aad::from(aad)),
                 black_box(inout),
             )
-            .unwrap();
+            .unwrap(),
+        );
     }
 }
 
