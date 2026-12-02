@@ -1,3 +1,4 @@
+use aws_lc_rs::aead::{CHACHA20_POLY1305, LessSafeKey, UnboundKey};
 use core::hint::black_box;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use fearless_simd::{Level, Simd, dispatch};
@@ -16,12 +17,17 @@ fn bench_chacha20poly1305(c: &mut Criterion) {
         group.bench_with_input(
             BenchmarkId::new("ceilte", label), &buf_size,
             |b, size| {
-                let input = vec![0u8; *size];
-                let mut output = vec![0u8; *size];
+                let mut inout = vec![0u8; *size];
                 b.iter(|| {
-                    dispatch!(level, simd => { ceilte_chacha20poly1305(simd, &key, &nonce, &aad, input.as_slice(), output.as_mut_slice()); });
+                    dispatch!(level, simd => { ceilte_chacha20poly1305(simd, &key, &nonce, &aad, inout.as_mut_slice()); });
                 })
             });
+        group.bench_with_input(BenchmarkId::new("aws-lc", label), &buf_size, |b, size| {
+            let mut inout = vec![0u8; *size];
+            b.iter(|| {
+                aws_lc_chacha20poly1305(&key, &nonce, &aad, inout.as_mut_slice());
+            })
+        });
     }
 
     fn ceilte_chacha20poly1305<S: Simd>(
@@ -29,16 +35,22 @@ fn bench_chacha20poly1305(c: &mut Criterion) {
         key: &[u8; 32],
         nonce: &[u8; 12],
         aad: &[u8],
-        input: &[u8],
-        output: &mut [u8],
+        inout: &mut [u8],
     ) {
         let chacha20poly1305 = ChaCha20Poly1305::new(simd, key);
-        _ = chacha20poly1305.encrypt(
-            black_box(nonce),
-            black_box(aad),
-            black_box(input),
-            black_box(output),
-        );
+        _ = chacha20poly1305.encrypt_in_place(black_box(nonce), black_box(aad), black_box(inout));
+    }
+
+    fn aws_lc_chacha20poly1305(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], inout: &mut [u8]) {
+        let key = UnboundKey::new(&CHACHA20_POLY1305, key).unwrap();
+        let key = LessSafeKey::new(key);
+        _ = key
+            .seal_in_place_separate_tag(
+                nonce.into(),
+                black_box(aws_lc_rs::aead::Aad::from(aad)),
+                black_box(inout),
+            )
+            .unwrap();
     }
 }
 

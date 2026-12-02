@@ -36,6 +36,8 @@ macro_rules! round {
         )+
         $(
             $d = $d.bitxor($a);
+        )+
+        $(
             $d = rotate_left!($d, 16);
         )+
         $(
@@ -43,6 +45,8 @@ macro_rules! round {
         )+
         $(
             $b = $b.bitxor($c);
+        )+
+        $(
             $b = rotate_left!($b, 12);
         )+
         $(
@@ -50,6 +54,8 @@ macro_rules! round {
         )+
         $(
             $d = $d.bitxor($a);
+        )+
+        $(
             $d = rotate_left!($d, 8);
         )+
         $(
@@ -57,6 +63,8 @@ macro_rules! round {
         )+
         $(
             $b = $b.bitxor($c);
+        )+
+        $(
             $b = rotate_left!($b, 7);
         )+
     }
