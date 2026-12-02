@@ -3,6 +3,8 @@ Ceilte
 
 Ceilte is a Rust library that provides implementations of some standard encryption functions used by TLS.
 
+At present, Ceilte is a research project: a way to explore whether cryptographic primitives written in portable, safe Rust can achieve speeds competitive with well-optimised assembly language implementations.
+
 Platforms Supported
 ===================
 - [x] AArch64 (little-endian only)
