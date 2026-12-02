@@ -45,8 +45,7 @@ impl<S: Simd> Poly1305<S> {
     }
 
     /// Process a full 16-byte block of input.
-    pub fn add_block(&mut self, block: u8x16<S>) {
-        let _secret_zone = SecretZone::new();
+    pub(crate) fn add_block(&mut self, block: u8x16<S>) {
         let block = u64x2::from_bytes(block);
         let block = [block[0], block[1], 1];
         self.process_block(&block);
