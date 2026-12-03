@@ -160,7 +160,7 @@ impl<S: Simd> Poly1305<S> {
         // computing self.acc = f mod (2^130 - 5). This can be done with a simple addition.
         // The reduction depends on an identity: 2^130 == 5 mod (2^130 - 5).
         //
-        // For brevity, let p refer to the modulus: p 2^130 - 5
+        // For brevity, let p refer to the modulus: p == 2^130 - 5
         // Note that p mod p == 0 (just as, say, 10 mod 10 == 0)
         //   (2^130 - 5) mod p == 0
         //   2^130 mod p - 5 mod p == 0
