@@ -1,18 +1,51 @@
 // SPDX-License-Identifier: MIT
 
 use crate::common::{Secret, SecretSlice, SecretSliceMut, SecretZone};
+use crate::symmetric::poly1305::Poly1305;
 use core::cmp::min;
 use core::ops::{Add, BitOr, BitXor, Shl, Shr};
 use fearless_simd::{
     Bytes, Simd, SimdBase, SimdFrom, SimdSplit, u8x16, u8x32, u32x4, u32x8, u64x2,
 };
 
-pub struct ChaCha20<S: Simd> {
+pub(crate) struct ChaCha20<S: Simd> {
     key: Secret<u32x8<S>>,
     nonce: u32x4<S>,
     simd: S,
 }
 
+// StitchedMac describes a Message Authentication Code whose calculation
+// can be stitched into the ChaCha implementation for faster processing.
+pub(crate) trait StitchedMac<S: Simd> {
+    fn add_block(&mut self, block: u8x16<S>);
+    fn add_padded(&mut self, input: &[u8]);
+}
+
+// A dummy implementation of StitchedMac that does no computation.
+pub(crate) struct NoMac {}
+
+impl<S: Simd> StitchedMac<S> for NoMac {
+    fn add_block(&mut self, _block: u8x16<S>) {}
+    fn add_padded(&mut self, _input: &[u8]) {}
+}
+
+impl<S: Simd> StitchedMac<S> for Poly1305<S> {
+    fn add_block(&mut self, block: u8x16<S>) {
+        Poly1305::add_block(self, block);
+    }
+
+    fn add_padded(&mut self, input: &[u8]) {
+        Self::add_padded(self, input)
+    }
+}
+
+// Rotate each lane of a vector register to the left by N bits.
+// Generally speaking, rustc+LLVM generates efficient code from
+// this, even on targets with no vector rotate instruction.
+// On aarch64, for example, the rotate-by-8 case becomes a `tbl`
+// instruction, the by-16 becomes `vrev32`, and the general case
+// that's expressed as two shifts and a bitwise-OR in the Rust
+// code becomes a `shl; usra` pair (no actual OR opcode needed).
 macro_rules! rotate_left {
     ($reg:expr, 8) => {
         $reg.swizzle_dyn([3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14])
@@ -74,7 +107,7 @@ impl<S: Simd> ChaCha20<S> {
     /// Construct a ChaCha20 cipher with the specified key and nonce.
     /// Note: the lower 32 bits of the nonce are used as the initial
     /// block counter.
-    pub fn new(simd: S, key: &[u8; 32], nonce: &[u8; 16]) -> Self {
+    pub(crate) fn new(simd: S, key: &[u8; 32], nonce: &[u8; 16]) -> Self {
         let key = Secret::new(u32x8::from_bytes(u8x32::simd_from(simd, *key)));
         let nonce = u32x4::from_bytes(u8x16::simd_from(simd, *nonce));
         Self { key, nonce, simd }
@@ -83,26 +116,65 @@ impl<S: Simd> ChaCha20<S> {
     const SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 
     /// Encrypt or decrypt `buffer`.
-    pub fn cipher_in_place(&mut self, buffer: &mut [u8]) {
+    pub(crate) fn cipher_in_place<const ENCRYPT: bool, M: StitchedMac<S>>(
+        &mut self,
+        buffer: &mut [u8],
+        mac: &mut M,
+    ) {
         let _secret_zone = SecretZone::new();
         let mut buffer = SecretSliceMut::new(buffer);
         let (blocks_x5, remainder) = buffer.as_chunks_mut::<320>();
         for block_x5 in blocks_x5 {
+            if !ENCRYPT {
+                for block in block_x5.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             self.process_block_x5_in_place(block_x5);
+            if ENCRYPT {
+                for block in block_x5.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
         }
         let (blocks_x2, remainder) = remainder.as_chunks_mut::<128>();
         for block_x2 in blocks_x2 {
+            if !ENCRYPT {
+                for block in block_x2.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             self.process_block_x2_in_place(block_x2);
+            if ENCRYPT {
+                for block in block_x2.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
         }
         let (blocks_x1, remainder) = remainder.as_chunks_mut::<64>();
         for block_x1 in blocks_x1 {
+            if !ENCRYPT {
+                for block in block_x1.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             self.process_block_x1_in_place(block_x1);
+            if ENCRYPT {
+                for block in block_x1.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
         }
         if !remainder.is_empty() {
             let mut keystream = [0; 64];
+            keystream[..remainder.len()].copy_from_slice(remainder);
+            if !ENCRYPT {
+                mac.add_padded(&keystream[0..remainder.len()]);
+            }
             self.process_block_x1_in_place(&mut keystream);
-            for (out, key) in remainder.iter_mut().zip(keystream.iter()) {
-                *out ^= key;
+            remainder.copy_from_slice(&keystream[..remainder.len()]);
+            if ENCRYPT {
+                mac.add_padded(&keystream[0..remainder.len()]);
             }
         }
     }
@@ -110,7 +182,12 @@ impl<S: Simd> ChaCha20<S> {
     /// Encrypt or decrypt the contents of `input` and `output`.
     /// If `output` is a smaller slice than `input`, only the first
     /// `output.len()` bytes of `input` are processed.
-    pub fn cipher(&mut self, input: &[u8], output: &mut [u8]) {
+    pub(crate) fn cipher<const ENCRYPT: bool, M: StitchedMac<S>>(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        mac: &mut M,
+    ) {
         let _secret_zone = SecretZone::new();
         let input = &input[..min(input.len(), output.len())];
         let input = SecretSlice::new(input);
@@ -118,33 +195,69 @@ impl<S: Simd> ChaCha20<S> {
         let (blocks_x5, remainder) = input.as_chunks::<320>();
         let mut offset = 0;
         for block_x5 in blocks_x5 {
+            if !ENCRYPT {
+                for block in block_x5.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             self.process_block_x5(
                 block_x5,
                 (&mut output[offset..offset + 320]).try_into().unwrap(),
             );
+            if ENCRYPT {
+                for block in output[offset..offset + 320].as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             offset += 320;
         }
         let (blocks_x2, remainder) = remainder.as_chunks::<128>();
         for block_x2 in blocks_x2 {
+            if !ENCRYPT {
+                for block in block_x2.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             self.process_block_x2(
                 block_x2,
                 (&mut output[offset..offset + 128]).try_into().unwrap(),
             );
+            if ENCRYPT {
+                for block in output[offset..offset + 128].as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             offset += 128;
         }
         let (blocks_x1, remainder) = remainder.as_chunks::<64>();
         for block_x1 in blocks_x1 {
+            if !ENCRYPT {
+                for block in block_x1.as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             self.process_block_x1(
                 block_x1,
                 (&mut output[offset..offset + 64]).try_into().unwrap(),
             );
+            if ENCRYPT {
+                for block in output[offset..offset + 64].as_chunks::<16>().0 {
+                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                }
+            }
             offset += 64;
         }
         if !remainder.is_empty() {
             let mut keystream = [0; 64];
             keystream[..remainder.len()].copy_from_slice(remainder);
+            if !ENCRYPT {
+                mac.add_padded(&keystream[0..remainder.len()]);
+            }
             self.process_block_x1_in_place(&mut keystream);
             output[offset..offset + remainder.len()].copy_from_slice(&keystream[..remainder.len()]);
+            if ENCRYPT {
+                mac.add_padded(&keystream[0..remainder.len()]);
+            }
         }
     }
 
@@ -704,12 +817,14 @@ mod tests {
         let level = Level::new();
         let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
         let mut output = vec![0; input.len()];
-        cipher.cipher(&input, &mut output);
+        let mut no_mac = NoMac {};
+        cipher.cipher::<false, NoMac>(&input, &mut output, &mut no_mac);
         assert_eq!(output, expected);
 
         let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
         let mut inout = input.to_owned();
-        cipher.cipher_in_place(&mut inout);
+        let mut no_mac = NoMac {};
+        cipher.cipher_in_place::<false, NoMac>(&mut inout, &mut no_mac);
         assert_eq!(*inout, *expected);
     }
 

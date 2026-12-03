@@ -51,6 +51,20 @@ impl<S: Simd> Poly1305<S> {
         self.process_block(&block);
     }
 
+    pub(crate) fn add_padded(&mut self, input: &[u8]) {
+        let (blocks, remainder) = input.as_chunks::<16>();
+        for block in blocks {
+            self.add_block(u8x16::from_slice(self.simd, block));
+        }
+        if !remainder.is_empty() {
+            let mut block = [0; 16];
+            block[..remainder.len()].copy_from_slice(remainder);
+            let low = u64::from_le_bytes(block[0..8].try_into().unwrap());
+            let high = u64::from_le_bytes(block[8..16].try_into().unwrap());
+            self.process_block(&[low, high, 1]);
+        }
+    }
+
     /// Process the remaining input (which may be empty), finish the Poly1305
     /// calculation, and return the result.
     pub fn finish(mut self, remaining_input: &[u8]) -> u8x16<S> {

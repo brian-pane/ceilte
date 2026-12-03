@@ -4,7 +4,7 @@ use crate::common::ConstTimeEq;
 use crate::common::Error;
 use crate::common::Error::*;
 use crate::common::SecretZone;
-use crate::symmetric::chacha20::ChaCha20;
+use crate::symmetric::chacha20::{ChaCha20, NoMac};
 use crate::symmetric::poly1305::Poly1305;
 use fearless_simd::{Bytes, Simd, SimdBase, SimdFrom, u8x16, u64x2};
 
@@ -91,27 +91,7 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         output: &mut [u8],
     ) -> u8x16<S> {
         let (mut chacha20, mut poly1305) = self.init_cipher(nonce, aad);
-
-        // FIXME stitch the MAC computation into the ChaCha20 loop for better cache locality.
-        if ENCRYPT {
-            chacha20.cipher(input, output);
-            let (blocks, remainder) = output.as_chunks::<16>();
-            for block in blocks {
-                poly1305.add_block(u8x16::from_slice(self.simd, block));
-            }
-            if !remainder.is_empty() {
-                poly1305.add_block(Self::pad(self.simd, remainder));
-            }
-        } else {
-            let (blocks, remainder) = input.as_chunks::<16>();
-            for block in blocks {
-                poly1305.add_block(u8x16::from_slice(self.simd, block));
-            }
-            if !remainder.is_empty() {
-                poly1305.add_block(Self::pad(self.simd, remainder));
-            }
-            chacha20.cipher(input, output);
-        }
+        chacha20.cipher::<ENCRYPT, Poly1305<S>>(input, output, &mut poly1305);
         let last_block = u64x2::simd_from(self.simd, [aad.len() as u64, input.len() as u64]);
         poly1305.add_block(last_block.to_bytes());
 
@@ -127,30 +107,9 @@ impl<S: Simd> ChaCha20Poly1305<S> {
         buffer: &mut [u8],
     ) -> u8x16<S> {
         let (mut chacha20, mut poly1305) = self.init_cipher(nonce, aad);
-
-        // FIXME stitch the MAC computation into the ChaCha20 loop for better cache locality.
-        if ENCRYPT {
-            chacha20.cipher_in_place(buffer);
-            let (blocks, remainder) = buffer.as_chunks::<16>();
-            for block in blocks {
-                poly1305.add_block(u8x16::from_slice(self.simd, block));
-            }
-            if !remainder.is_empty() {
-                poly1305.add_block(Self::pad(self.simd, remainder));
-            }
-        } else {
-            let (blocks, remainder) = buffer.as_chunks::<16>();
-            for block in blocks {
-                poly1305.add_block(u8x16::from_slice(self.simd, block));
-            }
-            if !remainder.is_empty() {
-                poly1305.add_block(Self::pad(self.simd, remainder));
-            }
-            chacha20.cipher_in_place(buffer);
-        }
+        chacha20.cipher_in_place::<ENCRYPT, Poly1305<S>>(buffer, &mut poly1305);
         let last_block = u64x2::simd_from(self.simd, [aad.len() as u64, buffer.len() as u64]);
         poly1305.add_block(last_block.to_bytes());
-
         poly1305.finish(&[])
     }
 
@@ -165,7 +124,8 @@ impl<S: Simd> ChaCha20Poly1305<S> {
 
         // Run the ChaCha20 block function once and use its output as the key for Poly1305.
         let mut poly1305_key = [0; 32];
-        chacha20.cipher_in_place(&mut poly1305_key);
+        let mut no_mac = NoMac {};
+        chacha20.cipher_in_place::<true, NoMac>(&mut poly1305_key, &mut no_mac);
         let mut poly1305 = Poly1305::new(self.simd, &poly1305_key);
 
         // Process the AAD bytes through the Poly1305 function. If the number of AAD bytes
