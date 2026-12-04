@@ -39,23 +39,47 @@ impl<S: Simd> StitchedMac<S> for Poly1305<S> {
     }
 }
 
-// Rotate each lane of a vector register to the left by N bits.
-// Generally speaking, rustc+LLVM generates efficient code from
-// this, even on targets with no vector rotate instruction.
-// On aarch64, for example, the rotate-by-8 case becomes a `tbl`
-// instruction, the by-16 becomes `vrev32`, and the general case
-// that's expressed as two shifts and a bitwise-OR in the Rust
-// code becomes a `shl; usra` pair (no actual OR opcode needed).
-macro_rules! rotate_left {
-    ($reg:expr, 8) => {
-        $reg.swizzle_dyn([3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14])
-    };
-    ($reg:expr, 16) => {
-        $reg.swizzle_dyn([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
-    };
-    ($reg:expr, $rot:literal) => {
-        $reg.shl($rot).bitor($reg.shr(32 - $rot))
-    };
+// A value on which the ChaCha round computations can be done,
+// e.g. a 32-bit unsigned integer or a vector thereof. This
+// abstraction enables the `round!` macro to work for both
+// scalar and vector values.
+trait ChaChaOperand {
+    // Wrapping add
+    fn sum(&self, rhs: Self) -> Self;
+    // Rotate left by `N` bits
+    fn rol<const N: u32>(&self) -> Self;
+}
+
+impl ChaChaOperand for u32 {
+    fn sum(&self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+
+    fn rol<const N: u32>(&self) -> Self {
+        self.rotate_left(N)
+    }
+}
+
+impl<S: Simd> ChaChaOperand for u32x4<S> {
+    fn sum(&self, rhs: Self) -> Self {
+        self.add(rhs)
+    }
+
+    fn rol<const N: u32>(&self) -> Self {
+        // Generally speaking, rustc+LLVM generates efficient code from
+        // this, even on targets with no vector rotate instruction.
+        // On aarch64, for example, the rotate-by-8 case becomes a `tbl`
+        // instruction, the by-16 becomes `vrev32`, and the general case
+        // that's expressed as two shifts and a bitwise-OR in the Rust
+        // code becomes a `shl; usra` pair (no actual OR opcode needed).
+        if N == 8 {
+            self.swizzle_dyn([3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14])
+        } else if N == 16 {
+            self.swizzle_dyn([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
+        } else {
+            self.shl(N).bitor(self.shr(32 - N))
+        }
+    }
 }
 
 // Compute a round of ChaCha for each of one or more blocks.
@@ -64,42 +88,18 @@ macro_rules! rotate_left {
 // instructions that don't depend on each other's results.
 macro_rules! round {
     ($($a:expr, $b:expr, $c:expr, $d:expr),+) => {
-        $(
-            $a = $a.add($b);
-        )+
-        $(
-            $d = $d.bitxor($a);
-        )+
-        $(
-            $d = rotate_left!($d, 16);
-        )+
-        $(
-            $c = $c.add($d);
-        )+
-        $(
-            $b = $b.bitxor($c);
-        )+
-        $(
-            $b = rotate_left!($b, 12);
-        )+
-        $(
-            $a = $a.add($b);
-        )+
-        $(
-            $d = $d.bitxor($a);
-        )+
-        $(
-            $d = rotate_left!($d, 8);
-        )+
-        $(
-            $c = $c.add($d);
-        )+
-        $(
-            $b = $b.bitxor($c);
-        )+
-        $(
-            $b = rotate_left!($b, 7);
-        )+
+        $(  $a = $a.sum($b);      )+
+        $(  $d = $d.bitxor($a);   )+
+        $(  $d = $d.rol::<16>();  )+
+        $(  $c = $c.sum($d);      )+
+        $(  $b = $b.bitxor($c);   )+
+        $(  $b = $b.rol::<12>();  )+
+        $(  $a = $a.sum($b);      )+
+        $(  $d = $d.bitxor($a);   )+
+        $(  $d = $d.rol::<8>();   )+
+        $(  $c = $c.sum($d);      )+
+        $(  $b = $b.bitxor($c);   )+
+        $(  $b = $b.rol::<7>();   )+
     }
 }
 
@@ -363,23 +363,23 @@ impl<S: Simd> ChaCha20<S> {
                 col_a[1], col_b[1], col_c[1], col_d[1],
                 col_a[2], col_b[2], col_c[2], col_d[2],
                 col_a[3], col_b[3], col_c[3], col_d[3],
-                row_a, row_b, row_c, row_d
+                row_a[0], row_b[0], row_c[0], row_d[0],
+                row_a[1], row_b[1], row_c[1], row_d[1],
+                row_a[2], row_b[2], row_c[2], row_d[2],
+                row_a[3], row_b[3], row_c[3], row_d[3]
             );
             // The operands are permuted differently for the odd-numbered rounds.
-            row_b = row_b.rotate_elements_left::<1>();
-            row_c = row_c.rotate_elements_left::<2>();
-            row_d = row_d.rotate_elements_left::<3>();
             #[rustfmt::skip]
             round!(
                 col_a[0], col_b[1], col_c[2], col_d[3],
                 col_a[1], col_b[2], col_c[3], col_d[0],
                 col_a[2], col_b[3], col_c[0], col_d[1],
                 col_a[3], col_b[0], col_c[1], col_d[2],
-                row_a, row_b, row_c, row_d
+                row_a[0], row_b[1], row_c[2], row_d[3],
+                row_a[1], row_b[2], row_c[3], row_d[0],
+                row_a[2], row_b[3], row_c[0], row_d[1],
+                row_a[3], row_b[0], row_c[1], row_d[2]
             );
-            row_b = row_b.rotate_elements_left::<3>();
-            row_c = row_c.rotate_elements_left::<2>();
-            row_d = row_d.rotate_elements_left::<1>();
         }
 
         // Transpose a group of column-wise vectors into row-wise.
@@ -494,47 +494,47 @@ impl<S: Simd> ChaCha20<S> {
     // Compute two blocks of ChaCha20.
     #[allow(clippy::type_complexity)]
     fn core_x2(&mut self) -> ([u32x4<S>; 2], [u32x4<S>; 2], [u32x4<S>; 2], [u32x4<S>; 2]) {
-        let mut row_a = [u32x4::simd_from(self.simd, Self::SIGMA); 2];
+        let mut a_rows = [u32x4::simd_from(self.simd, Self::SIGMA); 2];
         let (key0, key1) = self.key.split();
-        let mut row_b = [key0; 2];
-        let mut row_c = [key1; 2];
-        let mut row_d = [self.nonce; 2];
-        row_d[1] = row_d[1].add(u32x4::from_slice(self.simd, &[1, 0, 0, 0]));
-        let row_a_saved = row_a[0];
-        let row_b_saved = row_b[0];
-        let row_c_saved = row_c[0];
+        let mut b_rows = [key0; 2];
+        let mut c_rows = [key1; 2];
+        let mut d_rows = [self.nonce; 2];
+        d_rows[1][0] = d_rows[1][0].wrapping_add(1);
 
         for _ in 0..10 {
+            #[rustfmt::skip]
             round!(
-                row_a[0], row_b[0], row_c[0], row_d[0], row_a[1], row_b[1], row_c[1], row_d[1]
+                a_rows[0][0], b_rows[0][0], c_rows[0][0], d_rows[0][0],
+                a_rows[0][1], b_rows[0][1], c_rows[0][1], d_rows[0][1],
+                a_rows[0][2], b_rows[0][2], c_rows[0][2], d_rows[0][2],
+                a_rows[0][3], b_rows[0][3], c_rows[0][3], d_rows[0][3],
+                a_rows[1][0], b_rows[1][0], c_rows[1][0], d_rows[1][0],
+                a_rows[1][1], b_rows[1][1], c_rows[1][1], d_rows[1][1],
+                a_rows[1][2], b_rows[1][2], c_rows[1][2], d_rows[1][2],
+                a_rows[1][3], b_rows[1][3], c_rows[1][3], d_rows[1][3]
             );
-
-            // For the odd-numbered rounds, the operands are mixed differently,
-            // so we have to shuffle the vector lanes.
-            for i in 0..2 {
-                row_b[i] = row_b[i].rotate_elements_left::<1>();
-                row_c[i] = row_c[i].rotate_elements_left::<2>();
-                row_d[i] = row_d[i].rotate_elements_left::<3>();
-            }
+            #[rustfmt::skip]
             round!(
-                row_a[0], row_b[0], row_c[0], row_d[0], row_a[1], row_b[1], row_c[1], row_d[1]
+                a_rows[0][0], b_rows[0][1], c_rows[0][2], d_rows[0][3],
+                a_rows[0][1], b_rows[0][2], c_rows[0][3], d_rows[0][0],
+                a_rows[0][2], b_rows[0][3], c_rows[0][0], d_rows[0][1],
+                a_rows[0][3], b_rows[0][0], c_rows[0][1], d_rows[0][2],
+                a_rows[1][0], b_rows[1][1], c_rows[1][2], d_rows[1][3],
+                a_rows[1][1], b_rows[1][2], c_rows[1][3], d_rows[1][0],
+                a_rows[1][2], b_rows[1][3], c_rows[1][0], d_rows[1][1],
+                a_rows[1][3], b_rows[1][0], c_rows[1][1], d_rows[1][2]
             );
-            for i in 0..2 {
-                row_b[i] = row_b[i].rotate_elements_left::<3>();
-                row_c[i] = row_c[i].rotate_elements_left::<2>();
-                row_d[i] = row_d[i].rotate_elements_left::<1>();
-            }
         }
 
         for i in 0..2 {
-            row_a[i] = row_a[i].add(row_a_saved);
-            row_b[i] = row_b[i].add(row_b_saved);
-            row_c[i] = row_c[i].add(row_c_saved);
-            row_d[i] = row_d[i].add(self.nonce);
+            a_rows[i] = a_rows[i].add(u32x4::simd_from(self.simd, Self::SIGMA));
+            b_rows[i] = b_rows[i].add(key0);
+            c_rows[i] = c_rows[i].add(key1);
+            d_rows[i] = d_rows[i].add(self.nonce);
             self.nonce = self.nonce.add(u32x4::from_slice(self.simd, &[1, 0, 0, 0]));
         }
 
-        (row_a, row_b, row_c, row_d)
+        (a_rows, b_rows, c_rows, d_rows)
     }
 
     // Compute one block of ChaCha20 and exclusive-or the results onto `buffer`.
@@ -582,17 +582,20 @@ impl<S: Simd> ChaCha20<S> {
         let row_d_saved = row_d;
 
         for _ in 0..10 {
-            round!(row_a, row_b, row_c, row_d);
-
-            // For the odd-numbered rounds, the operands are mixed differently,
-            // so we have to shuffle the vector lanes.
-            row_b = row_b.rotate_elements_left::<1>();
-            row_c = row_c.rotate_elements_left::<2>();
-            row_d = row_d.rotate_elements_left::<3>();
-            round!(row_a, row_b, row_c, row_d);
-            row_b = row_b.rotate_elements_left::<3>();
-            row_c = row_c.rotate_elements_left::<2>();
-            row_d = row_d.rotate_elements_left::<1>();
+            #[rustfmt::skip]
+            round!(
+                row_a[0], row_b[0], row_c[0], row_d[0],
+                row_a[1], row_b[1], row_c[1], row_d[1],
+                row_a[2], row_b[2], row_c[2], row_d[2],
+                row_a[3], row_b[3], row_c[3], row_d[3]
+            );
+            #[rustfmt::skip]
+            round!(
+                row_a[0], row_b[1], row_c[2], row_d[3],
+                row_a[1], row_b[2], row_c[3], row_d[0],
+                row_a[2], row_b[3], row_c[0], row_d[1],
+                row_a[3], row_b[0], row_c[1], row_d[2]
+            );
         }
 
         row_a = row_a.add(row_a_saved);
