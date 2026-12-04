@@ -504,26 +504,26 @@ impl<S: Simd> ChaCha20<S> {
         for _ in 0..10 {
             #[rustfmt::skip]
             round!(
-                a_rows[0][0], b_rows[0][0], c_rows[0][0], d_rows[0][0],
-                a_rows[0][1], b_rows[0][1], c_rows[0][1], d_rows[0][1],
-                a_rows[0][2], b_rows[0][2], c_rows[0][2], d_rows[0][2],
-                a_rows[0][3], b_rows[0][3], c_rows[0][3], d_rows[0][3],
+                a_rows[0], b_rows[0], c_rows[0], d_rows[0],
                 a_rows[1][0], b_rows[1][0], c_rows[1][0], d_rows[1][0],
                 a_rows[1][1], b_rows[1][1], c_rows[1][1], d_rows[1][1],
                 a_rows[1][2], b_rows[1][2], c_rows[1][2], d_rows[1][2],
                 a_rows[1][3], b_rows[1][3], c_rows[1][3], d_rows[1][3]
             );
+            b_rows[0] = b_rows[0].rotate_elements_left::<1>();
+            c_rows[0] = c_rows[0].rotate_elements_left::<2>();
+            d_rows[0] = d_rows[0].rotate_elements_left::<3>();
             #[rustfmt::skip]
             round!(
-                a_rows[0][0], b_rows[0][1], c_rows[0][2], d_rows[0][3],
-                a_rows[0][1], b_rows[0][2], c_rows[0][3], d_rows[0][0],
-                a_rows[0][2], b_rows[0][3], c_rows[0][0], d_rows[0][1],
-                a_rows[0][3], b_rows[0][0], c_rows[0][1], d_rows[0][2],
+                a_rows[0], b_rows[0], c_rows[0], d_rows[0],
                 a_rows[1][0], b_rows[1][1], c_rows[1][2], d_rows[1][3],
                 a_rows[1][1], b_rows[1][2], c_rows[1][3], d_rows[1][0],
                 a_rows[1][2], b_rows[1][3], c_rows[1][0], d_rows[1][1],
                 a_rows[1][3], b_rows[1][0], c_rows[1][1], d_rows[1][2]
             );
+            b_rows[0] = b_rows[0].rotate_elements_left::<3>();
+            c_rows[0] = c_rows[0].rotate_elements_left::<2>();
+            d_rows[0] = d_rows[0].rotate_elements_left::<1>();
         }
 
         for i in 0..2 {
