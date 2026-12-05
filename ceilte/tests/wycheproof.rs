@@ -29,7 +29,7 @@ mod tests {
                     let mut output = vec![0; plaintext.len()];
 
                     // Test encryption
-                    let result = chacha20poly1305.encrypt(nonce.try_into().unwrap(), aad, plaintext, &mut output);
+                    let result = chacha20poly1305.encrypt(simd, nonce.try_into().unwrap(), aad, plaintext, &mut output);
                     match test.result {
                         TestResult::Valid => {
                             if let Ok(actual_tag) = result {
@@ -46,7 +46,7 @@ mod tests {
 
                     // Test decryption
                     let mut output = vec![0; ciphertext.len()];
-                    let result = chacha20poly1305.decrypt(nonce.try_into().unwrap(), aad, ciphertext, &mut output, tag);
+                    let result = chacha20poly1305.decrypt(simd, nonce.try_into().unwrap(), aad, ciphertext, &mut output, tag);
                     match test.result {
                         TestResult::Valid => {
                             assert!(result.is_ok());

@@ -3,39 +3,46 @@
 use crate::common::{Secret, SecretSlice, SecretSliceMut, SecretZone};
 use crate::symmetric::poly1305::Poly1305;
 use core::cmp::min;
+use core::marker::PhantomData;
 use core::ops::{Add, BitOr, BitXor, Shl, Shr};
 use fearless_simd::{
-    Bytes, Simd, SimdBase, SimdFrom, SimdSplit, u8x16, u8x32, u32x4, u32x8, u64x2,
+    Bytes, Simd, SimdBase, SimdFrom, SimdSplit, u8x16, u8x32, u32x4, u32x8, u64x2, u64x4,
 };
+use fearless_simd_macros::simd;
 
 pub(crate) struct ChaCha20<S: Simd> {
     key: Secret<u32x8<S>>,
     nonce: u32x4<S>,
-    simd: S,
+    _simd: PhantomData<S>,
 }
 
 // StitchedMac describes a Message Authentication Code whose calculation
 // can be stitched into the ChaCha implementation for faster processing.
 pub(crate) trait StitchedMac<S: Simd> {
-    fn add_block(&mut self, block: u8x16<S>);
-    fn add_padded(&mut self, input: &[u8]);
+    fn add_block(&mut self, simd: S, block: u8x16<S>);
+    fn add_padded(&mut self, simd: S, input: &[u8]);
 }
 
 // A dummy implementation of StitchedMac that does no computation.
 pub(crate) struct NoMac {}
 
 impl<S: Simd> StitchedMac<S> for NoMac {
-    fn add_block(&mut self, _block: u8x16<S>) {}
-    fn add_padded(&mut self, _input: &[u8]) {}
+    #[simd]
+    fn add_block(&mut self, _simd: S, _block: u8x16<S>) {}
+
+    #[simd]
+    fn add_padded(&mut self, _simd: S, _input: &[u8]) {}
 }
 
 impl<S: Simd> StitchedMac<S> for Poly1305<S> {
-    fn add_block(&mut self, block: u8x16<S>) {
-        Poly1305::add_block(self, block);
+    #[simd]
+    fn add_block(&mut self, simd: S, block: u8x16<S>) {
+        Poly1305::add_block(self, simd, block);
     }
 
-    fn add_padded(&mut self, input: &[u8]) {
-        Self::add_padded(self, input)
+    #[simd]
+    fn add_padded(&mut self, simd: S, input: &[u8]) {
+        Poly1305::add_padded(self, simd, input)
     }
 }
 
@@ -43,42 +50,84 @@ impl<S: Simd> StitchedMac<S> for Poly1305<S> {
 // e.g. a 32-bit unsigned integer or a vector thereof. This
 // abstraction enables the `round!` macro to work for both
 // scalar and vector values.
-trait ChaChaOperand {
+trait ChaChaOperand<S: Simd> {
     // Wrapping add
-    fn sum(&self, rhs: Self) -> Self;
+    fn sum(&mut self, simd: S, rhs: Self);
     // Rotate left by `N` bits
-    fn rol<const N: u32>(&self) -> Self;
+    fn rol<const N: u32>(&mut self, simd: S);
+    // Exclusive-or
+    fn xor(&mut self, simd: S, rhs: Self);
 }
 
-impl ChaChaOperand for u32 {
-    fn sum(&self, rhs: Self) -> Self {
-        self.wrapping_add(rhs)
+impl<S: Simd> ChaChaOperand<S> for u32x4<S> {
+    #[simd]
+    fn sum(&mut self, simd: S, rhs: Self) {
+        *self = self.add(rhs);
     }
 
-    fn rol<const N: u32>(&self) -> Self {
-        self.rotate_left(N)
-    }
-}
-
-impl<S: Simd> ChaChaOperand for u32x4<S> {
-    fn sum(&self, rhs: Self) -> Self {
-        self.add(rhs)
-    }
-
-    fn rol<const N: u32>(&self) -> Self {
+    #[simd]
+    fn rol<const N: u32>(&mut self, simd: S) {
         // Generally speaking, rustc+LLVM generates efficient code from
         // this, even on targets with no vector rotate instruction.
         // On aarch64, for example, the rotate-by-8 case becomes a `tbl`
         // instruction, the by-16 becomes `vrev32`, and the general case
         // that's expressed as two shifts and a bitwise-OR in the Rust
         // code becomes a `shl; usra` pair (no actual OR opcode needed).
-        if N == 8 {
+        *self = if N == 8 {
             self.swizzle_dyn([3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14])
         } else if N == 16 {
             self.swizzle_dyn([2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13])
         } else {
             self.shl(N).bitor(self.shr(32 - N))
-        }
+        };
+    }
+
+    #[simd]
+    fn xor(&mut self, simd: S, rhs: Self) {
+        *self = self.bitxor(rhs);
+    }
+}
+
+impl<S: Simd> ChaChaOperand<S> for u32x8<S> {
+    #[simd]
+    fn sum(&mut self, simd: S, rhs: Self) {
+        *self = self.add(rhs);
+    }
+
+    #[simd]
+    fn rol<const N: u32>(&mut self, simd: S) {
+        *self = if N == 8 {
+            self.swizzle_dyn([
+                3, 0, 1, 2, 7, 4, 5, 6, 11, 8, 9, 10, 15, 12, 13, 14, 19, 16, 17, 18, 23, 20, 21,
+                22, 27, 24, 25, 26, 31, 28, 29, 30,
+            ])
+        } else if N == 16 {
+            self.swizzle_dyn([
+                2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13, 18, 19, 16, 17, 22, 23, 20,
+                21, 26, 27, 24, 25, 30, 31, 28, 29,
+            ])
+        } else {
+            self.shl(N).bitor(self.shr(32 - N))
+        };
+    }
+
+    #[simd]
+    fn xor(&mut self, simd: S, rhs: Self) {
+        *self = self.bitxor(rhs);
+    }
+}
+
+impl<S: Simd> ChaChaOperand<S> for u32 {
+    fn sum(&mut self, _simd: S, rhs: Self) {
+        *self = self.wrapping_add(rhs);
+    }
+
+    fn rol<const N: u32>(&mut self, _simd: S) {
+        *self = self.rotate_left(N);
+    }
+
+    fn xor(&mut self, _simd: S, rhs: Self) {
+        *self = self.bitxor(rhs);
     }
 }
 
@@ -87,19 +136,19 @@ impl<S: Simd> ChaChaOperand for u32x4<S> {
 // of multiple blocks is interleaved to help the CPU schedule
 // instructions that don't depend on each other's results.
 macro_rules! round {
-    ($($a:expr, $b:expr, $c:expr, $d:expr),+) => {
-        $(  $a = $a.sum($b);      )+
-        $(  $d = $d.bitxor($a);   )+
-        $(  $d = $d.rol::<16>();  )+
-        $(  $c = $c.sum($d);      )+
-        $(  $b = $b.bitxor($c);   )+
-        $(  $b = $b.rol::<12>();  )+
-        $(  $a = $a.sum($b);      )+
-        $(  $d = $d.bitxor($a);   )+
-        $(  $d = $d.rol::<8>();   )+
-        $(  $c = $c.sum($d);      )+
-        $(  $b = $b.bitxor($c);   )+
-        $(  $b = $b.rol::<7>();   )+
+    ($simd:expr, $($a:expr, $b:expr, $c:expr, $d:expr),+) => {
+        $(  $a.sum($simd, $b);    )+
+        $(  $d.xor($simd, $a);    )+
+        $(  $d.rol::<16>($simd);  )+
+        $(  $c.sum($simd, $d);    )+
+        $(  $b.xor($simd, $c);    )+
+        $(  $b.rol::<12>($simd);  )+
+        $(  $a.sum($simd, $b);    )+
+        $(  $d.xor($simd, $a);    )+
+        $(  $d.rol::<8>($simd);   )+
+        $(  $c.sum($simd, $d);    )+
+        $(  $b.xor($simd, $c);    )+
+        $(  $b.rol::<7>($simd);   )+
     }
 }
 
@@ -107,33 +156,56 @@ impl<S: Simd> ChaCha20<S> {
     /// Construct a ChaCha20 cipher with the specified key and nonce.
     /// Note: the lower 32 bits of the nonce are used as the initial
     /// block counter.
+    #[simd]
     pub(crate) fn new(simd: S, key: &[u8; 32], nonce: &[u8; 16]) -> Self {
         let key = Secret::new(u32x8::from_bytes(u8x32::simd_from(simd, *key)));
         let nonce = u32x4::from_bytes(u8x16::simd_from(simd, *nonce));
-        Self { key, nonce, simd }
+        Self {
+            key,
+            nonce,
+            _simd: PhantomData,
+        }
     }
 
     const SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 
     /// Encrypt or decrypt `buffer`.
+    #[simd]
     pub(crate) fn cipher_in_place<const ENCRYPT: bool, M: StitchedMac<S>>(
         &mut self,
+        simd: S,
         buffer: &mut [u8],
         mac: &mut M,
     ) {
         let _secret_zone = SecretZone::new();
-        let mut buffer = SecretSliceMut::new(buffer);
-        let (blocks_x5, remainder) = buffer.as_chunks_mut::<320>();
-        for block_x5 in blocks_x5 {
+        let remainder = &mut *SecretSliceMut::new(buffer);
+
+        let (blocks_x8, remainder) = remainder.as_chunks_mut::<512>();
+        for block_x8 in blocks_x8 {
             if !ENCRYPT {
-                for block in block_x5.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                for block in block_x8.as_chunks::<16>().0 {
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
-            self.process_block_x5_in_place(block_x5);
+            self.process_block_x8_in_place(simd, block_x8);
             if ENCRYPT {
-                for block in block_x5.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                for block in block_x8.as_chunks::<16>().0 {
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
+                }
+            }
+        }
+
+        let (blocks_x4, remainder) = remainder.as_chunks_mut::<256>();
+        for block_x4 in blocks_x4 {
+            if !ENCRYPT {
+                for block in block_x4.as_chunks::<16>().0 {
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
+                }
+            }
+            self.process_block_x4_in_place(simd, block_x4);
+            if ENCRYPT {
+                for block in block_x4.as_chunks::<16>().0 {
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
         }
@@ -141,13 +213,13 @@ impl<S: Simd> ChaCha20<S> {
         for block_x2 in blocks_x2 {
             if !ENCRYPT {
                 for block in block_x2.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
-            self.process_block_x2_in_place(block_x2);
+            self.process_block_x2_in_place(simd, block_x2);
             if ENCRYPT {
                 for block in block_x2.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
         }
@@ -155,13 +227,13 @@ impl<S: Simd> ChaCha20<S> {
         for block_x1 in blocks_x1 {
             if !ENCRYPT {
                 for block in block_x1.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
-            self.process_block_x1_in_place(block_x1);
+            self.process_block_x1_in_place(simd, block_x1);
             if ENCRYPT {
                 for block in block_x1.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
         }
@@ -169,12 +241,12 @@ impl<S: Simd> ChaCha20<S> {
             let mut keystream = [0; 64];
             keystream[..remainder.len()].copy_from_slice(remainder);
             if !ENCRYPT {
-                mac.add_padded(&keystream[0..remainder.len()]);
+                mac.add_padded(simd, &keystream[0..remainder.len()]);
             }
-            self.process_block_x1_in_place(&mut keystream);
+            self.process_block_x1_in_place(simd, &mut keystream);
             remainder.copy_from_slice(&keystream[..remainder.len()]);
             if ENCRYPT {
-                mac.add_padded(&keystream[0..remainder.len()]);
+                mac.add_padded(simd, &keystream[0..remainder.len()]);
             }
         }
     }
@@ -182,8 +254,10 @@ impl<S: Simd> ChaCha20<S> {
     /// Encrypt or decrypt the contents of `input` and `output`.
     /// If `output` is a smaller slice than `input`, only the first
     /// `output.len()` bytes of `input` are processed.
+    #[simd]
     pub(crate) fn cipher<const ENCRYPT: bool, M: StitchedMac<S>>(
         &mut self,
+        simd: S,
         input: &[u8],
         output: &mut [u8],
         mac: &mut M,
@@ -192,39 +266,41 @@ impl<S: Simd> ChaCha20<S> {
         let input = &input[..min(input.len(), output.len())];
         let input = SecretSlice::new(input);
         let mut output = SecretSliceMut::new(output);
-        let (blocks_x5, remainder) = input.as_chunks::<320>();
+        let (blocks_x4, remainder) = input.as_chunks::<256>();
         let mut offset = 0;
-        for block_x5 in blocks_x5 {
+        for block_x4 in blocks_x4 {
             if !ENCRYPT {
-                for block in block_x5.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                for block in block_x4.as_chunks::<16>().0 {
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
-            self.process_block_x5(
-                block_x5,
-                (&mut output[offset..offset + 320]).try_into().unwrap(),
+            self.process_block_x4(
+                simd,
+                block_x4,
+                (&mut output[offset..offset + 256]).try_into().unwrap(),
             );
             if ENCRYPT {
-                for block in output[offset..offset + 320].as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                for block in output[offset..offset + 256].as_chunks::<16>().0 {
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
-            offset += 320;
+            offset += 256;
         }
         let (blocks_x2, remainder) = remainder.as_chunks::<128>();
         for block_x2 in blocks_x2 {
             if !ENCRYPT {
                 for block in block_x2.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
             self.process_block_x2(
+                simd,
                 block_x2,
                 (&mut output[offset..offset + 128]).try_into().unwrap(),
             );
             if ENCRYPT {
                 for block in output[offset..offset + 128].as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
             offset += 128;
@@ -233,16 +309,17 @@ impl<S: Simd> ChaCha20<S> {
         for block_x1 in blocks_x1 {
             if !ENCRYPT {
                 for block in block_x1.as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
             self.process_block_x1(
+                simd,
                 block_x1,
                 (&mut output[offset..offset + 64]).try_into().unwrap(),
             );
             if ENCRYPT {
                 for block in output[offset..offset + 64].as_chunks::<16>().0 {
-                    mac.add_block(u8x16::simd_from(self.simd, *block));
+                    mac.add_block(simd, u8x16::simd_from(simd, *block));
                 }
             }
             offset += 64;
@@ -251,59 +328,248 @@ impl<S: Simd> ChaCha20<S> {
             let mut keystream = [0; 64];
             keystream[..remainder.len()].copy_from_slice(remainder);
             if !ENCRYPT {
-                mac.add_padded(&keystream[0..remainder.len()]);
+                mac.add_padded(simd, &keystream[0..remainder.len()]);
             }
-            self.process_block_x1_in_place(&mut keystream);
+            self.process_block_x1_in_place(simd, &mut keystream);
             output[offset..offset + remainder.len()].copy_from_slice(&keystream[..remainder.len()]);
             if ENCRYPT {
-                mac.add_padded(&keystream[0..remainder.len()]);
+                mac.add_padded(simd, &keystream[0..remainder.len()]);
             }
         }
     }
 
-    // Compute five blocks of ChaCha20 and exclusive-or the results onto `buffer`.
-    fn process_block_x5_in_place(&mut self, buffer: &mut [u8; 320]) {
-        let (a_rows, b_rows, c_rows, d_rows) = self.core_x5();
-        for i in 0..5 {
+    // Compute eight blocks of ChaCha20 and exclusive-or the results onto `buffer`.
+    #[simd]
+    fn process_block_x8_in_place(&mut self, simd: S, buffer: &mut [u8; 512]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x8(simd);
+        for i in 0..4 {
+            let (a0, a1) = a_rows[i].split();
+            let (b0, b1) = b_rows[i].split();
+            let (c0, c1) = c_rows[i].split();
+            let (d0, d1) = d_rows[i].split();
             Self::xor_in_place(
+                simd,
+                a0,
+                (&mut buffer[i * 128..i * 128 + 16]).try_into().unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                b0,
+                (&mut buffer[i * 128 + 16..i * 128 + 32])
+                    .try_into()
+                    .unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                c0,
+                (&mut buffer[i * 128 + 32..i * 128 + 48])
+                    .try_into()
+                    .unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                d0,
+                (&mut buffer[i * 128 + 48..i * 128 + 64])
+                    .try_into()
+                    .unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                a1,
+                (&mut buffer[i * 128 + 64..i * 128 + 80])
+                    .try_into()
+                    .unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                b1,
+                (&mut buffer[i * 128 + 80..i * 128 + 96])
+                    .try_into()
+                    .unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                c1,
+                (&mut buffer[i * 128 + 96..i * 128 + 112])
+                    .try_into()
+                    .unwrap(),
+            );
+            Self::xor_in_place(
+                simd,
+                d1,
+                (&mut buffer[i * 128 + 112..i * 128 + 128])
+                    .try_into()
+                    .unwrap(),
+            );
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    #[simd]
+    fn core_x8(&mut self, simd: S) -> ([u32x8<S>; 4], [u32x8<S>; 4], [u32x8<S>; 4], [u32x8<S>; 4]) {
+        // Transpose the state into columns, which will make it more efficient to
+        // compute the ChaCha rounds.
+
+        // Transpose the state into columns, which will make it more efficient to
+        // compute the ChaCha rounds.
+        let mut col_a = [
+            u32x8::simd_from(simd, Self::SIGMA[0]),
+            u32x8::simd_from(simd, Self::SIGMA[1]),
+            u32x8::simd_from(simd, Self::SIGMA[2]),
+            u32x8::simd_from(simd, Self::SIGMA[3]),
+        ];
+        let mut col_b = [
+            u32x8::simd_from(simd, self.key[0]),
+            u32x8::simd_from(simd, self.key[1]),
+            u32x8::simd_from(simd, self.key[2]),
+            u32x8::simd_from(simd, self.key[3]),
+        ];
+        let mut col_c = [
+            u32x8::simd_from(simd, self.key[4]),
+            u32x8::simd_from(simd, self.key[5]),
+            u32x8::simd_from(simd, self.key[6]),
+            u32x8::simd_from(simd, self.key[7]),
+        ];
+        let mut col_d = [
+            u32x8::simd_from(simd, self.nonce[0]),
+            u32x8::simd_from(simd, self.nonce[1]),
+            u32x8::simd_from(simd, self.nonce[2]),
+            u32x8::simd_from(simd, self.nonce[3]),
+        ];
+        for i in 1..8 {
+            col_d[0][i] = col_d[0][i].wrapping_add(i as u32);
+        }
+
+        // Compute 20 rounds of ChaCha.
+        for _ in 0..10 {
+            #[rustfmt::skip]
+            round!(
+                simd,
+                col_a[0], col_b[0], col_c[0], col_d[0],
+                col_a[1], col_b[1], col_c[1], col_d[1],
+                col_a[2], col_b[2], col_c[2], col_d[2],
+                col_a[3], col_b[3], col_c[3], col_d[3]
+            );
+            #[rustfmt::skip]
+            round!(
+                simd,
+                col_a[0], col_b[1], col_c[2], col_d[3],
+                col_a[1], col_b[2], col_c[3], col_d[0],
+                col_a[2], col_b[3], col_c[0], col_d[1],
+                col_a[3], col_b[0], col_c[1], col_d[2]
+            );
+        }
+
+        // Transpose a group of column-wise vectors into row-wise.
+        fn cols_to_rows<S: Simd>(cols: &[u32x8<S>; 4]) -> [u32x8<S>; 4] {
+            // Input:
+            //   cols[0] = [x0_0, x1_0, x2_0, x3_0, x4_0, x5_0, x6_0, x7_0]
+            //   cols[1] = [x0_1, x1_1, x2_1, x3_1, x4_1, x5_1, x6_1, x7_1]
+            //   cols[2] = [x0_2, x1_2, x2_2, x3_2, x4_2, x5_2, x6_2, x7_2]
+            //   cols[3] = [x0_3, x1_3, x2_3, x3_3, x4_3, x5_3, x6_3, x7_3]
+            // Output:
+            //   rows[0] = [x0_0, x0_1, x0_2, x0_3, x1_0, x1_1, x1_2, x1_3]
+            //   rows[1] = [x2_0, x2_1, x2_2, x2_3, x3_0, x3_1, x3_2, x3_3]
+            //   rows[2] = [x4_0, x4_1, x4_2, x4_3, x5_0, x5_1, x5_2, x5_3]
+            //   rows[3] = [x6_0, x6_1, x6_2, x6_3, x7_0, x7_1, x7_2, x7_3]
+
+            // zip0 = [(x0_0, x0_1), (x1_0, x1_1), (x2_0, x2_1), (x3_0, x3_1)]
+            // zip1 = [(x4_0, x4_1), (x5_0, x5_1), (x6_0, x6_1), (x7_0, x7_1)]
+
+            let (zip0, zip1) = cols[0].interleave(cols[1]);
+            let zip0: u64x4<S> = zip0.bitcast();
+            let zip1: u64x4<S> = zip1.bitcast();
+
+            // zip2 = [(x0_2, x0_3), (x1_2, x1_3), (x2_2, x2_3), (x3_0, x3_3)]
+            // zip3 = [(x4_2, x4_3), (x5_2, x5_3), (x6_2, x6_3), (x7_2, x7_3)]
+            let (zip2, zip3) = cols[2].interleave(cols[3]);
+            let zip2: u64x4<S> = zip2.bitcast();
+            let zip3: u64x4<S> = zip3.bitcast();
+
+            [
+                zip0.zip_low(zip2).bitcast(),
+                zip0.zip_high(zip2).bitcast(),
+                zip1.zip_low(zip3).bitcast(),
+                zip1.zip_high(zip3).bitcast(),
+            ]
+        }
+
+        // Add the original value to each row to complete the ChaCha computation.
+        let mut a_rows = cols_to_rows(&col_a);
+        for a in a_rows.iter_mut() {
+            *a = a.add(u32x8::block_splat(u32x4::simd_from(simd, Self::SIGMA)));
+        }
+        let (key_low, key_high) = self.key.split();
+        let mut b_rows = cols_to_rows(&col_b);
+        for b in b_rows.iter_mut() {
+            *b = b.add(u32x8::block_splat(key_low));
+        }
+        let mut c_rows = cols_to_rows(&col_c);
+        for c in c_rows.iter_mut() {
+            *c = c.add(u32x8::block_splat(key_high));
+        }
+        let mut d_rows = cols_to_rows(&col_d);
+        for d in d_rows.iter_mut() {
+            *d = d.add(u32x8::block_splat(self.nonce));
+            d[4] = d[4].wrapping_add(1);
+            self.nonce[0] = self.nonce[0].wrapping_add(2);
+        }
+
+        (a_rows, b_rows, c_rows, d_rows)
+    }
+
+    // Compute four blocks of ChaCha20 and exclusive-or the results onto `buffer`.
+    #[simd]
+    fn process_block_x4_in_place(&mut self, simd: S, buffer: &mut [u8; 256]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x4(simd);
+        for i in 0..4 {
+            Self::xor_in_place(
+                simd,
                 a_rows[i],
                 (&mut buffer[i * 64..i * 64 + 16]).try_into().unwrap(),
             );
             Self::xor_in_place(
+                simd,
                 b_rows[i],
                 (&mut buffer[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
             );
             Self::xor_in_place(
+                simd,
                 c_rows[i],
                 (&mut buffer[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
             );
             Self::xor_in_place(
+                simd,
                 d_rows[i],
                 (&mut buffer[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
             );
         }
     }
 
-    // Compute five blocks of ChaCha20, xor the result with the bytes from `input`, and write to `output`.
-    fn process_block_x5(&mut self, input: &[u8; 320], output: &mut [u8; 320]) {
-        let (a_rows, b_rows, c_rows, d_rows) = self.core_x5();
-        for i in 0..5 {
+    // Compute four blocks of ChaCha20, xor the result with the bytes from `input`, and write to `output`.
+    fn process_block_x4(&mut self, simd: S, input: &[u8; 256], output: &mut [u8; 256]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x4(simd);
+        for i in 0..4 {
             Self::xor(
+                simd,
                 a_rows[i],
                 (&input[i * 64..i * 64 + 16]).try_into().unwrap(),
                 (&mut output[i * 64..i * 64 + 16]).try_into().unwrap(),
             );
             Self::xor(
+                simd,
                 b_rows[i],
                 (&input[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
                 (&mut output[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
             );
             Self::xor(
+                simd,
                 c_rows[i],
                 (&input[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
                 (&mut output[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
             );
             Self::xor(
+                simd,
                 d_rows[i],
                 (&input[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
                 (&mut output[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
@@ -311,33 +577,34 @@ impl<S: Simd> ChaCha20<S> {
         }
     }
 
-    // Compute five blocks of ChaCha20.
+    // Compute four blocks of ChaCha20.
     #[allow(clippy::type_complexity)]
-    fn core_x5(&mut self) -> ([u32x4<S>; 5], [u32x4<S>; 5], [u32x4<S>; 5], [u32x4<S>; 5]) {
+    #[simd]
+    fn core_x4(&mut self, simd: S) -> ([u32x4<S>; 4], [u32x4<S>; 4], [u32x4<S>; 4], [u32x4<S>; 4]) {
         // Transpose the state into columns, which will make it more efficient to
         // compute the ChaCha rounds.
         let mut col_a = [
-            u32x4::simd_from(self.simd, Self::SIGMA[0]),
-            u32x4::simd_from(self.simd, Self::SIGMA[1]),
-            u32x4::simd_from(self.simd, Self::SIGMA[2]),
-            u32x4::simd_from(self.simd, Self::SIGMA[3]),
+            u32x4::simd_from(simd, Self::SIGMA[0]),
+            u32x4::simd_from(simd, Self::SIGMA[1]),
+            u32x4::simd_from(simd, Self::SIGMA[2]),
+            u32x4::simd_from(simd, Self::SIGMA[3]),
         ];
         let mut col_b = [
-            u32x4::simd_from(self.simd, self.key[0]),
-            u32x4::simd_from(self.simd, self.key[1]),
-            u32x4::simd_from(self.simd, self.key[2]),
-            u32x4::simd_from(self.simd, self.key[3]),
+            u32x4::simd_from(simd, self.key[0]),
+            u32x4::simd_from(simd, self.key[1]),
+            u32x4::simd_from(simd, self.key[2]),
+            u32x4::simd_from(simd, self.key[3]),
         ];
         let mut col_c = [
-            u32x4::simd_from(self.simd, self.key[4]),
-            u32x4::simd_from(self.simd, self.key[5]),
-            u32x4::simd_from(self.simd, self.key[6]),
-            u32x4::simd_from(self.simd, self.key[7]),
+            u32x4::simd_from(simd, self.key[4]),
+            u32x4::simd_from(simd, self.key[5]),
+            u32x4::simd_from(simd, self.key[6]),
+            u32x4::simd_from(simd, self.key[7]),
         ];
         let n0 = self.nonce[0];
         let mut col_d = [
             u32x4::from_slice(
-                self.simd,
+                simd,
                 &[
                     n0,
                     n0.wrapping_add(1),
@@ -345,45 +612,34 @@ impl<S: Simd> ChaCha20<S> {
                     n0.wrapping_add(3),
                 ],
             ),
-            u32x4::simd_from(self.simd, self.nonce[1]),
-            u32x4::simd_from(self.simd, self.nonce[2]),
-            u32x4::simd_from(self.simd, self.nonce[3]),
+            u32x4::simd_from(simd, self.nonce[1]),
+            u32x4::simd_from(simd, self.nonce[2]),
+            u32x4::simd_from(simd, self.nonce[3]),
         ];
-
-        let mut row_a = u32x4::simd_from(self.simd, Self::SIGMA);
-        let (mut row_b, mut row_c) = self.key.split();
-        let mut row_d = self.nonce;
-        row_d[0] = row_d[0].wrapping_add(4);
 
         // Compute 20 rounds of ChaCha.
         for _ in 0..10 {
             #[rustfmt::skip]
             round!(
+                simd,
                 col_a[0], col_b[0], col_c[0], col_d[0],
                 col_a[1], col_b[1], col_c[1], col_d[1],
                 col_a[2], col_b[2], col_c[2], col_d[2],
-                col_a[3], col_b[3], col_c[3], col_d[3],
-                row_a[0], row_b[0], row_c[0], row_d[0],
-                row_a[1], row_b[1], row_c[1], row_d[1],
-                row_a[2], row_b[2], row_c[2], row_d[2],
-                row_a[3], row_b[3], row_c[3], row_d[3]
+                col_a[3], col_b[3], col_c[3], col_d[3]
             );
             // The operands are permuted differently for the odd-numbered rounds.
             #[rustfmt::skip]
             round!(
+                simd,
                 col_a[0], col_b[1], col_c[2], col_d[3],
                 col_a[1], col_b[2], col_c[3], col_d[0],
                 col_a[2], col_b[3], col_c[0], col_d[1],
-                col_a[3], col_b[0], col_c[1], col_d[2],
-                row_a[0], row_b[1], row_c[2], row_d[3],
-                row_a[1], row_b[2], row_c[3], row_d[0],
-                row_a[2], row_b[3], row_c[0], row_d[1],
-                row_a[3], row_b[0], row_c[1], row_d[2]
+                col_a[3], col_b[0], col_c[1], col_d[2]
             );
         }
 
         // Transpose a group of column-wise vectors into row-wise.
-        fn cols_to_rows<S: Simd>(cols: &[u32x4<S>; 4], row: u32x4<S>) -> [u32x4<S>; 5] {
+        fn cols_to_rows<S: Simd>(cols: &[u32x4<S>; 4]) -> [u32x4<S>; 4] {
             // Input:
             //   cols[0] = [x0_0, x1_0, x2_0, x3_0]
             //   cols[1] = [x0_1, x1_1, x2_1, x3_1]
@@ -410,25 +666,24 @@ impl<S: Simd> ChaCha20<S> {
                 zip0.zip_high(zip2).bitcast(),
                 zip1.zip_low(zip3).bitcast(),
                 zip1.zip_high(zip3).bitcast(),
-                row,
             ]
         }
 
         // Add the original value to each row to complete the ChaCha computation.
-        let mut a_rows = cols_to_rows(&col_a, row_a);
+        let mut a_rows = cols_to_rows(&col_a);
         for a in a_rows.iter_mut() {
-            *a = a.add(u32x4::simd_from(self.simd, Self::SIGMA));
+            *a = a.add(u32x4::simd_from(simd, Self::SIGMA));
         }
         let (key_low, key_high) = self.key.split();
-        let mut b_rows = cols_to_rows(&col_b, row_b);
+        let mut b_rows = cols_to_rows(&col_b);
         for b in b_rows.iter_mut() {
             *b = b.add(key_low);
         }
-        let mut c_rows = cols_to_rows(&col_c, row_c);
+        let mut c_rows = cols_to_rows(&col_c);
         for c in c_rows.iter_mut() {
             *c = c.add(key_high);
         }
-        let mut d_rows = cols_to_rows(&col_d, row_d);
+        let mut d_rows = cols_to_rows(&col_d);
         for d in d_rows.iter_mut() {
             *d = d.add(self.nonce);
             self.nonce[0] = self.nonce[0].wrapping_add(1);
@@ -437,26 +692,31 @@ impl<S: Simd> ChaCha20<S> {
     }
 
     // Compute two blocks of ChaCha20 and exclusive-or the results onto `buffer`.
-    fn process_block_x2_in_place(&mut self, buffer: &mut [u8; 128]) {
-        let (a_rows, b_rows, c_rows, d_rows) = self.core_x2();
+    #[simd]
+    fn process_block_x2_in_place(&mut self, simd: S, buffer: &mut [u8; 128]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x2(simd);
         let mut offset = 0;
         for i in 0..2 {
             Self::xor_in_place(
+                simd,
                 a_rows[i],
                 (&mut buffer[offset..offset + 16]).try_into().unwrap(),
             );
             offset += 16;
             Self::xor_in_place(
+                simd,
                 b_rows[i],
                 (&mut buffer[offset..offset + 16]).try_into().unwrap(),
             );
             offset += 16;
             Self::xor_in_place(
+                simd,
                 c_rows[i],
                 (&mut buffer[offset..offset + 16]).try_into().unwrap(),
             );
             offset += 16;
             Self::xor_in_place(
+                simd,
                 d_rows[i],
                 (&mut buffer[offset..offset + 16]).try_into().unwrap(),
             );
@@ -465,25 +725,30 @@ impl<S: Simd> ChaCha20<S> {
     }
 
     // Compute one blocks of ChaCha20, xor the result with the contents of `input`, and write to `output`.
-    fn process_block_x2(&mut self, input: &[u8; 128], output: &mut [u8; 128]) {
-        let (a_rows, b_rows, c_rows, d_rows) = self.core_x2();
+    #[simd]
+    fn process_block_x2(&mut self, simd: S, input: &[u8; 128], output: &mut [u8; 128]) {
+        let (a_rows, b_rows, c_rows, d_rows) = self.core_x2(simd);
         for i in 0..2 {
             Self::xor(
+                simd,
                 a_rows[i],
                 (&input[i * 64..i * 64 + 16]).try_into().unwrap(),
                 (&mut output[i * 64..i * 64 + 16]).try_into().unwrap(),
             );
             Self::xor(
+                simd,
                 b_rows[i],
                 (&input[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
                 (&mut output[i * 64 + 16..i * 64 + 32]).try_into().unwrap(),
             );
             Self::xor(
+                simd,
                 c_rows[i],
                 (&input[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
                 (&mut output[i * 64 + 32..i * 64 + 48]).try_into().unwrap(),
             );
             Self::xor(
+                simd,
                 d_rows[i],
                 (&input[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
                 (&mut output[i * 64 + 48..i * 64 + 64]).try_into().unwrap(),
@@ -493,8 +758,9 @@ impl<S: Simd> ChaCha20<S> {
 
     // Compute two blocks of ChaCha20.
     #[allow(clippy::type_complexity)]
-    fn core_x2(&mut self) -> ([u32x4<S>; 2], [u32x4<S>; 2], [u32x4<S>; 2], [u32x4<S>; 2]) {
-        let mut a_rows = [u32x4::simd_from(self.simd, Self::SIGMA); 2];
+    #[simd]
+    fn core_x2(&mut self, simd: S) -> ([u32x4<S>; 2], [u32x4<S>; 2], [u32x4<S>; 2], [u32x4<S>; 2]) {
+        let mut a_rows = [u32x4::simd_from(simd, Self::SIGMA); 2];
         let (key0, key1) = self.key.split();
         let mut b_rows = [key0; 2];
         let mut c_rows = [key1; 2];
@@ -504,6 +770,7 @@ impl<S: Simd> ChaCha20<S> {
         for _ in 0..10 {
             #[rustfmt::skip]
             round!(
+                simd,
                 a_rows[0], b_rows[0], c_rows[0], d_rows[0],
                 a_rows[1][0], b_rows[1][0], c_rows[1][0], d_rows[1][0],
                 a_rows[1][1], b_rows[1][1], c_rows[1][1], d_rows[1][1],
@@ -515,6 +782,7 @@ impl<S: Simd> ChaCha20<S> {
             d_rows[0] = d_rows[0].rotate_elements_left::<3>();
             #[rustfmt::skip]
             round!(
+                simd,
                 a_rows[0], b_rows[0], c_rows[0], d_rows[0],
                 a_rows[1][0], b_rows[1][1], c_rows[1][2], d_rows[1][3],
                 a_rows[1][1], b_rows[1][2], c_rows[1][3], d_rows[1][0],
@@ -527,44 +795,50 @@ impl<S: Simd> ChaCha20<S> {
         }
 
         for i in 0..2 {
-            a_rows[i] = a_rows[i].add(u32x4::simd_from(self.simd, Self::SIGMA));
+            a_rows[i] = a_rows[i].add(u32x4::simd_from(simd, Self::SIGMA));
             b_rows[i] = b_rows[i].add(key0);
             c_rows[i] = c_rows[i].add(key1);
             d_rows[i] = d_rows[i].add(self.nonce);
-            self.nonce = self.nonce.add(u32x4::from_slice(self.simd, &[1, 0, 0, 0]));
+            self.nonce = self.nonce.add(u32x4::from_slice(simd, &[1, 0, 0, 0]));
         }
 
         (a_rows, b_rows, c_rows, d_rows)
     }
 
     // Compute one block of ChaCha20 and exclusive-or the results onto `buffer`.
-    fn process_block_x1_in_place(&mut self, buffer: &mut [u8; 64]) {
-        let (row_a, row_b, row_c, row_d) = self.core_x1();
-        Self::xor_in_place(row_a, (&mut buffer[0..16]).try_into().unwrap());
-        Self::xor_in_place(row_b, (&mut buffer[16..32]).try_into().unwrap());
-        Self::xor_in_place(row_c, (&mut buffer[32..48]).try_into().unwrap());
-        Self::xor_in_place(row_d, (&mut buffer[48..64]).try_into().unwrap());
+    #[simd]
+    fn process_block_x1_in_place(&mut self, simd: S, buffer: &mut [u8; 64]) {
+        let (row_a, row_b, row_c, row_d) = self.core_x1(simd);
+        Self::xor_in_place(simd, row_a, (&mut buffer[0..16]).try_into().unwrap());
+        Self::xor_in_place(simd, row_b, (&mut buffer[16..32]).try_into().unwrap());
+        Self::xor_in_place(simd, row_c, (&mut buffer[32..48]).try_into().unwrap());
+        Self::xor_in_place(simd, row_d, (&mut buffer[48..64]).try_into().unwrap());
     }
 
     // Compute one block of ChaCha20, xor the result with the contents of `input`, and write to `output`.
-    fn process_block_x1(&mut self, input: &[u8; 64], output: &mut [u8; 64]) {
-        let (row_a, row_b, row_c, row_d) = self.core_x1();
+    #[simd]
+    fn process_block_x1(&mut self, simd: S, input: &[u8; 64], output: &mut [u8; 64]) {
+        let (row_a, row_b, row_c, row_d) = self.core_x1(simd);
         Self::xor(
+            simd,
             row_a,
             (&input[0..16]).try_into().unwrap(),
             (&mut output[0..16]).try_into().unwrap(),
         );
         Self::xor(
+            simd,
             row_b,
             (&input[16..32]).try_into().unwrap(),
             (&mut output[16..32]).try_into().unwrap(),
         );
         Self::xor(
+            simd,
             row_c,
             (&input[32..48]).try_into().unwrap(),
             (&mut output[32..48]).try_into().unwrap(),
         );
         Self::xor(
+            simd,
             row_d,
             (&input[48..64]).try_into().unwrap(),
             (&mut output[48..64]).try_into().unwrap(),
@@ -572,8 +846,9 @@ impl<S: Simd> ChaCha20<S> {
     }
 
     // Compute one block of ChaCha20.
-    fn core_x1(&mut self) -> (u32x4<S>, u32x4<S>, u32x4<S>, u32x4<S>) {
-        let mut row_a = u32x4::simd_from(self.simd, Self::SIGMA);
+    #[simd]
+    fn core_x1(&mut self, simd: S) -> (u32x4<S>, u32x4<S>, u32x4<S>, u32x4<S>) {
+        let mut row_a = u32x4::simd_from(simd, Self::SIGMA);
         let (mut row_b, mut row_c) = self.key.split();
         let mut row_d = self.nonce;
         let row_a_saved = row_a;
@@ -584,6 +859,7 @@ impl<S: Simd> ChaCha20<S> {
         for _ in 0..10 {
             #[rustfmt::skip]
             round!(
+                simd,
                 row_a[0], row_b[0], row_c[0], row_d[0],
                 row_a[1], row_b[1], row_c[1], row_d[1],
                 row_a[2], row_b[2], row_c[2], row_d[2],
@@ -591,6 +867,7 @@ impl<S: Simd> ChaCha20<S> {
             );
             #[rustfmt::skip]
             round!(
+                simd,
                 row_a[0], row_b[1], row_c[2], row_d[3],
                 row_a[1], row_b[2], row_c[3], row_d[0],
                 row_a[2], row_b[3], row_c[0], row_d[1],
@@ -610,14 +887,16 @@ impl<S: Simd> ChaCha20<S> {
     }
 
     // Exclusive-or `value` onto the contents of `buffer`.
-    fn xor_in_place(value: u32x4<S>, buffer: &mut [u8; 16]) {
+    #[simd]
+    fn xor_in_place(simd: S, value: u32x4<S>, buffer: &mut [u8; 16]) {
         let current = u8x16::simd_from(value.simd, *buffer);
         let result = value.to_bytes().bitxor(current);
         result.store_array(buffer);
     }
 
     // Exclusive-or `value` with the contents of `input` and write to `output`.
-    fn xor(value: u32x4<S>, input: &[u8; 16], output: &mut [u8; 16]) {
+    #[simd]
+    fn xor(simd: S, value: u32x4<S>, input: &[u8; 16], output: &mut [u8; 16]) {
         let current = u8x16::simd_from(value.simd, *input);
         let result = value.to_bytes().bitxor(current);
         result.store_array(output);
@@ -822,13 +1101,13 @@ mod tests {
             let mut cipher = ChaCha20::new(simd, &key, &nonce);
             let mut output = vec![0; input.len()];
             let mut no_mac = NoMac {};
-            cipher.cipher::<false, NoMac>(&input, &mut output, &mut no_mac);
+            cipher.cipher::<false, NoMac>(simd, &input, &mut output, &mut no_mac);
             assert_eq!(output, expected);
 
             let mut cipher = ChaCha20::new(simd, &key, &nonce);
             let mut inout = input.to_owned();
             let mut no_mac = NoMac {};
-            cipher.cipher_in_place::<false, NoMac>(&mut inout, &mut no_mac);
+            cipher.cipher_in_place::<false, NoMac>(simd, &mut inout, &mut no_mac);
             assert_eq!(*inout, *expected);
         });
     }
