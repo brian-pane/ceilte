@@ -818,17 +818,19 @@ mod tests {
     // Verify both the `cipher` and the `cipher_in_place` functions of `ChaCha20`.
     fn test_chacha20(key: &[u8; 32], nonce: &[u8; 16], input: &[u8], expected: &[u8]) {
         let level = Level::new();
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut output = vec![0; input.len()];
-        let mut no_mac = NoMac {};
-        cipher.cipher::<false, NoMac>(&input, &mut output, &mut no_mac);
-        assert_eq!(output, expected);
+        dispatch!(level, simd => {
+            let mut cipher = ChaCha20::new(simd, &key, &nonce);
+            let mut output = vec![0; input.len()];
+            let mut no_mac = NoMac {};
+            cipher.cipher::<false, NoMac>(&input, &mut output, &mut no_mac);
+            assert_eq!(output, expected);
 
-        let mut cipher = dispatch!(level, simd => ChaCha20::new(simd, &key, &nonce));
-        let mut inout = input.to_owned();
-        let mut no_mac = NoMac {};
-        cipher.cipher_in_place::<false, NoMac>(&mut inout, &mut no_mac);
-        assert_eq!(*inout, *expected);
+            let mut cipher = ChaCha20::new(simd, &key, &nonce);
+            let mut inout = input.to_owned();
+            let mut no_mac = NoMac {};
+            cipher.cipher_in_place::<false, NoMac>(&mut inout, &mut no_mac);
+            assert_eq!(*inout, *expected);
+        });
     }
 
     fn u32_to_bytes(vals: &[u32]) -> Vec<u8> {
