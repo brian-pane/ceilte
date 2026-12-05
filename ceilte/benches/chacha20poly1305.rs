@@ -39,6 +39,7 @@ fn bench_chacha20poly1305(c: &mut Criterion) {
     ) {
         let chacha20poly1305 = ChaCha20Poly1305::new(simd, key);
         _ = black_box(chacha20poly1305.encrypt_in_place(
+            simd,
             black_box(nonce),
             black_box(aad),
             black_box(inout),

@@ -8,7 +8,7 @@ At present, Ceilte is a research project: a way to explore whether cryptographic
 Platforms Supported
 ===================
 - [x] AArch64 (little-endian only)
-- [ ] x86_64 (planned)
+- [x] x86_64
 
 Features
 ========
@@ -19,12 +19,6 @@ This project is being developed without AI assistance, so development may procee
 - [x] ChaCha20-Poly1305
 - [ ] AES-GCM (planned)
 
-**Symmetric Encryption**
-- [x] ChaCha20
-
-**Message Authentication**
-- [x] Poly1305
-
 Acknowledgements
 ================
 
@@ -34,4 +28,4 @@ Ceilte uses:
 
 * [fearless_simd](https://docs.rs/fearless_simd/latest/fearless_simd/) to implement performant vectorized code in portable Rust
 * [Wycheproof](https://github.com/C2SP/wycheproof) test vectors to check the correctness of its implementations
-* the [ctgrind](https://www.imperialviolet.org/2010/04/01/ctgrind.html) mode of (Valgrind)[https://valgrind.org/] to test that its cryptographic functions run in constant time without leaking information via memory or cache side channels
+* the [ctgrind](https://www.imperialviolet.org/2010/04/01/ctgrind.html) mode of [Valgrind(https://valgrind.org/) to test that its cryptographic functions run in constant time without leaking information via memory or cache side channels

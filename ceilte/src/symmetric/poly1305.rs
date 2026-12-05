@@ -7,7 +7,9 @@
 
 use crate::common::SecretZone;
 use crate::common::debug_assert;
+use core::marker::PhantomData;
 use fearless_simd::{Bytes, Simd, SimdBase, u8x16, u64x2};
+use fearless_simd_macros::simd;
 
 pub struct Poly1305<S: Simd> {
     // Accumulator: 131 bits, split into 3 x u64
@@ -19,10 +21,11 @@ pub struct Poly1305<S: Simd> {
     // Upper half of the 256-bit key, added to the result at the end (RFC 8439, section 2.5)
     s: [u64; 2],
 
-    simd: S,
+    _simd: PhantomData<S>,
 }
 
 impl<S: Simd> Poly1305<S> {
+    #[simd]
     pub fn new(simd: S, key: &[u8; 32]) -> Self {
         let acc = [0; 3];
         // As described in RFC 8493 section 2.5.1, the key is clamped by masking it
@@ -41,37 +44,45 @@ impl<S: Simd> Poly1305<S> {
             u64::from_le_bytes(key[16..24].try_into().unwrap()),
             u64::from_le_bytes(key[24..32].try_into().unwrap()),
         ];
-        Self { acc, r, s, simd }
+        Self {
+            acc,
+            r,
+            s,
+            _simd: PhantomData,
+        }
     }
 
     /// Process a full 16-byte block of input.
-    pub(crate) fn add_block(&mut self, block: u8x16<S>) {
+    #[simd]
+    pub(crate) fn add_block(&mut self, simd: S, block: u8x16<S>) {
         let block = u64x2::from_bytes(block);
         let block = [block[0], block[1], 1];
-        self.process_block(&block);
+        self.process_block(simd, &block);
     }
 
-    pub(crate) fn add_padded(&mut self, input: &[u8]) {
+    #[simd]
+    pub(crate) fn add_padded(&mut self, simd: S, input: &[u8]) {
         let (blocks, remainder) = input.as_chunks::<16>();
         for block in blocks {
-            self.add_block(u8x16::from_slice(self.simd, block));
+            self.add_block(simd, u8x16::from_slice(simd, block));
         }
         if !remainder.is_empty() {
             let mut block = [0; 16];
             block[..remainder.len()].copy_from_slice(remainder);
             let low = u64::from_le_bytes(block[0..8].try_into().unwrap());
             let high = u64::from_le_bytes(block[8..16].try_into().unwrap());
-            self.process_block(&[low, high, 1]);
+            self.process_block(simd, &[low, high, 1]);
         }
     }
 
     /// Process the remaining input (which may be empty), finish the Poly1305
     /// calculation, and return the result.
-    pub fn finish(mut self, remaining_input: &[u8]) -> u8x16<S> {
+    #[simd]
+    pub fn finish(mut self, simd: S, remaining_input: &[u8]) -> u8x16<S> {
         let _secret_zone = SecretZone::new();
         let (blocks, remainder) = remaining_input.as_chunks::<16>();
         for block in blocks {
-            self.add_block(u8x16::from_slice(self.simd, block));
+            self.add_block(simd, u8x16::from_slice(simd, block));
         }
         if !remainder.is_empty() {
             let mut block = [0; 16];
@@ -79,7 +90,7 @@ impl<S: Simd> Poly1305<S> {
             block[remainder.len()] = 0x01;
             let low = u64::from_le_bytes(block[0..8].try_into().unwrap());
             let high = u64::from_le_bytes(block[8..16].try_into().unwrap());
-            self.process_block(&[low, high, 0]);
+            self.process_block(simd, &[low, high, 0]);
         }
 
         // Fully reduce the accumulator, by subtracting 2^130 - 5 if the
@@ -101,11 +112,12 @@ impl<S: Simd> Poly1305<S> {
         (self.acc[0], carry) = self.acc[0].overflowing_add(self.s[0]);
         (self.acc[1], _) = self.acc[1].carrying_add(self.s[1], carry);
 
-        u64x2::from_slice(self.simd, &self.acc[0..2]).to_bytes()
+        u64x2::from_slice(simd, &self.acc[0..2]).to_bytes()
     }
 
     // Compute the Poly1305 algorithm for a block `n` and update the accumulator.
-    fn process_block(&mut self, n: &[u64; 3]) {
+    #[simd]
+    fn process_block(&mut self, simd: S, n: &[u64; 3]) {
         // Step 1: acc += n
         let mut carry: bool;
         (self.acc[0], carry) = self.acc[0].overflowing_add(n[0]);
@@ -442,16 +454,16 @@ mod tests {
         dispatch!(level, simd => {
             // Consume all the input at once.
             let mac = Poly1305::new(simd, &key);
-            assert_eq!(mac.finish(input).as_slice(), expected);
+            assert_eq!(mac.finish(simd, input).as_slice(), expected);
 
             // Consume the input a block at a time.
             let mut mac = Poly1305::new(simd, &key);
             let (blocks, remainder) = input.as_chunks::<16>();
             for block in blocks {
                 let block = u8x16::from_slice(simd, block);
-                mac.add_block(block);
+                mac.add_block(simd, block);
             }
-            assert_eq!(mac.finish(remainder).as_slice(), expected);
+            assert_eq!(mac.finish(simd, remainder).as_slice(), expected);
         });
     }
 }
