@@ -19,6 +19,29 @@ This project is being developed without AI assistance, so development may procee
 - [x] ChaCha20-Poly1305
 - [ ] AES-GCM (planned)
 
+Instructions
+============
+
+Build
+```
+cargo build --release
+```
+
+Run the unit tests
+```
+cargo test
+```
+
+Test for constant-time operation (requires Linux with Valgrind installed)
+```
+env CARGO_TARGET_$(rustc -vV | sed -n 's|host: ||p' | tr '[a-z]-' '[A-Z]_')_RUNNER="valgrind --track-origins=yes --error-exitcode=1" cargo test
+```
+
+Run the performance benchmark tests
+```
+cargo bench
+```
+
 Acknowledgements
 ================
 
