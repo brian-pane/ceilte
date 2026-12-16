@@ -159,7 +159,7 @@ impl<S: Simd> Poly1305<S> {
             debug_assert!(d4.leading_zeros() >= 1);
             let e0 = d0;
             let (e1, carry) = d1.overflowing_add(d2);
-            // d3 < 4 * 2^60, and d4 < 2^60, so d3 + d4 < 5 * 2^60, therfore this add won't overflow.
+            // d3 < 4 * 2^60, and d4 < 2^60, so d3 + d4 < 5 * 2^60, therefore this add won't overflow.
             let (e2, _) = d3.carrying_add(d4, carry);
             (e0, e1, e2)
         }
